@@ -14,7 +14,7 @@ import { Card } from '../../components/Card'
 import { ConfirmDialog } from '../../components/ConfirmDialog'
 import { MOTION_DURATION, MOTION_EASE, useGsapScope } from '../../motion/useGsap'
 import { DataTable, type DataTableColumn } from '../../components/DataTable'
-import { InfoBar } from '../../components/InfoBar'
+import { NoticeLayer } from '../../components/NoticeLayer'
 import { Modal } from '../../components/Modal'
 import { EmptyState, ErrorState, LoadingState, PageShell } from '../../components/PageShell'
 import { TabBar, TabPanel, type TabItem } from '../../components/TabBar'
@@ -268,18 +268,7 @@ export default function UpstreamsPage() {
 
   return (
     <PageShell>
-      {notice !== undefined && (
-        <InfoBar
-          severity={notice.severity}
-          title={notice.title}
-          description={notice.description}
-          meta={notice.meta}
-        >
-          <button type="button" className="btn btn-subtle btn-sm" onClick={() => setNotice(undefined)}>
-            关闭
-          </button>
-        </InfoBar>
-      )}
+      <NoticeLayer notice={notice} onDismiss={() => setNotice(undefined)} />
 
       <Card title="MCP 接入" subtitle="上游接入清单与内置 MCP 安装目录">
         <TabBar idBase="upstreams" items={TABS} value={tab} onChange={setTab} label="MCP 接入分栏" />

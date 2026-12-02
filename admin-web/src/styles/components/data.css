@@ -122,6 +122,12 @@
   line-height: 16px;
 }
 
+/* 冻结的操作列里是 nowrap 的按钮组，不存在省略需求；放开裁剪让键盘焦点环能画出单元格。 */
+.data-table td.cell-sticky .cell-text {
+  overflow: visible;
+  text-overflow: clip;
+}
+
 .data-table .cell-mono {
   font-family: var(--font-mono);
   font-size: var(--fs-12);

@@ -8,7 +8,7 @@ import { Card } from '../../components/Card'
 import { ConfirmDialog } from '../../components/ConfirmDialog'
 import { DataTable, type DataTableColumn } from '../../components/DataTable'
 import { Field } from '../../components/Field'
-import { InfoBar } from '../../components/InfoBar'
+import { NoticeLayer } from '../../components/NoticeLayer'
 import { EmptyState, ErrorState, LoadingState, PageShell } from '../../components/PageShell'
 import type { Notice } from '../../notice'
 import { GROUP_SOURCE_LABEL } from '../../labels'
@@ -255,18 +255,7 @@ export default function GroupsPage() {
 
   return (
     <PageShell>
-      {notice !== undefined && (
-        <InfoBar
-          severity={notice.severity}
-          title={notice.title}
-          description={notice.description}
-          meta={notice.meta}
-        >
-          <button type="button" className="btn btn-subtle btn-sm" onClick={() => setNotice(undefined)}>
-            关闭
-          </button>
-        </InfoBar>
-      )}
+      <NoticeLayer notice={notice} onDismiss={() => setNotice(undefined)} />
 
       <Card title="筛选">
         <form

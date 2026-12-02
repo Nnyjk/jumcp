@@ -21,9 +21,21 @@
   transition: background-color var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard);
 }
 
+/* 焦点：鼠标点击不留 2px 强调色框；键盘 Tab 仍由 tokens.css 的全局 :focus-visible 给出焦点框。 */
+.btn:focus:not(:focus-visible),
+.segmented button:focus:not(:focus-visible),
+.theme-option:focus:not(:focus-visible),
+.modal-close:focus:not(:focus-visible),
+.nav-collapse:focus:not(:focus-visible),
+button.inline-link:focus:not(:focus-visible),
+.toggle-input:focus:not(:focus-visible),
+select:focus:not(:focus-visible),
+input[type='checkbox']:focus:not(:focus-visible) {
+  outline: none;
+}
+
 .btn:hover:not(:disabled) {
   background: var(--surface-control-hover);
-  border-color: var(--text-tertiary);
 }
 
 .btn:active:not(:disabled) {
@@ -69,8 +81,8 @@
   gap: 6px;
 }
 
+/* 选中态只换填充与文字色；基础边框保持中性，不再叠一层强调色描边。 */
 .btn[aria-pressed='true'] {
-  border-color: var(--accent-border);
   background: var(--accent-subtle);
   color: var(--accent);
 }
@@ -122,11 +134,14 @@
   background: var(--surface-control-hover);
 }
 
-.input:focus-visible,
-.select:focus-visible {
+/* 字段聚焦只用强调色描边 + 内下划线表达，不再与全局 2px outline 叠加：
+ * 鼠标与键盘得到同一个焦点面，和相邻控件的唯一差异就是这抹强调色。 */
+.input:focus,
+.select:focus,
+.textarea:focus {
   border-color: var(--accent);
   box-shadow: inset 0 -2px 0 var(--accent);
-  outline-offset: 1px;
+  outline: none;
 }
 
 .select {
@@ -141,3 +156,21 @@
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%23c5c5c5' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
 }
 
+
+/* 弹窗内的表单字段：比面板再向内压一档，字段不再是压在灰面板上的白块；
+ * 次级按钮仍取 surface-control，与字段底色保持可辨差异。 */
+.modal-panel .input,
+.modal-panel .select,
+.modal-panel .textarea {
+  background-color: var(--surface-field);
+}
+
+.modal-panel .input:hover,
+.modal-panel .select:hover,
+.modal-panel .textarea:hover {
+  background-color: var(--surface-field-hover);
+}
+
+.modal-panel .btn-secondary {
+  background-color: var(--surface-control);
+}

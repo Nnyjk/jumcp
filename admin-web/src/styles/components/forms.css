@@ -235,9 +235,10 @@
   color: var(--text-primary);
 }
 
+/* 选中用填充 + 文字色表达：1px 内描边在深色主题下会和半透明填充叠成脏边，
+ * 分段控件本身已经是胶囊，填充足够区分选中。 */
 .segmented button[aria-pressed='true'] {
   background: var(--accent-subtle);
-  box-shadow: inset 0 0 0 1px var(--accent-border);
   color: var(--accent);
   font-weight: 600;
 }
