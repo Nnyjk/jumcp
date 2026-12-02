@@ -50,6 +50,13 @@
   --surface-sticky: rgba(250, 250, 250, 0.86);
   --surface-opaque: #fafafa;
 
+  /* 弹窗表面层次：面板 → 标题/页脚分区 → 字段。面板近不透明，字段向内压一档，
+   * 避免旧观感里「灰面板 + 白表单块」把字段顶成最亮面。 */
+  --surface-modal: rgba(252, 252, 252, 0.94);
+  --surface-modal-chrome: rgba(0, 0, 0, 0.025);
+  --surface-field: rgba(0, 0, 0, 0.035);
+  --surface-field-hover: rgba(0, 0, 0, 0.06);
+
   --border: rgba(0, 0, 0, 0.06);
   --border-strong: rgba(0, 0, 0, 0.12);
 
@@ -158,6 +165,11 @@
   --surface-control-hover: rgba(255, 255, 255, 0.09);
   --surface-sticky: rgba(38, 38, 38, 0.88);
   --surface-opaque: #262626;
+
+  --surface-modal: rgba(45, 45, 45, 0.94);
+  --surface-modal-chrome: rgba(255, 255, 255, 0.04);
+  --surface-field: rgba(255, 255, 255, 0.055);
+  --surface-field-hover: rgba(255, 255, 255, 0.09);
 
   --border: rgba(255, 255, 255, 0.09);
   --border-strong: rgba(255, 255, 255, 0.14);

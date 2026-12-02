@@ -21,7 +21,7 @@ import { CallTable } from '../../components/CallTable'
 import { Card } from '../../components/Card'
 import { DefinitionView } from '../../components/DefinitionView'
 import { DetailField, DetailGrid } from '../../components/DetailGrid'
-import { InfoBar } from '../../components/InfoBar'
+import { NoticeLayer } from '../../components/NoticeLayer'
 import { EmptyState, ErrorState, LoadingState, PageShell } from '../../components/PageShell'
 import { TabBar, TabPanel } from '../../components/TabBar'
 import type { Notice } from '../../notice'
@@ -77,7 +77,7 @@ export function CapabilityDossier({
   const queryClient = useQueryClient()
   const [tab, setTab] = useState<DossierTab>(initialTab)
   const [windowDays, setWindowDays] = useState<number>(7)
-  const [notice, setNotice] = useState<Notice | null>(null)
+  const [notice, setNotice] = useState<Notice | undefined>(undefined)
 
   const detailQuery = useQuery({
     queryKey: ['capability-detail', id],
@@ -169,18 +169,7 @@ export function CapabilityDossier({
     <PageShell>
       <BackButton label={backLabel} onClick={onBack} />
 
-      {notice !== null && (
-        <InfoBar
-          severity={notice.severity}
-          title={notice.title}
-          description={notice.description}
-          meta={notice.meta}
-        >
-          <button type="button" className="btn btn-subtle btn-sm" onClick={() => setNotice(null)}>
-            关闭
-          </button>
-        </InfoBar>
-      )}
+      <NoticeLayer notice={notice} onDismiss={() => setNotice(undefined)} />
 
       <Card>
         <header className="dossier-head">

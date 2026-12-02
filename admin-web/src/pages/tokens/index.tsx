@@ -10,7 +10,7 @@ import {
 import { indexGroups, indexRoles, useGroupsQuery, useRolesQuery } from '../../api/queries'
 import type { AccessTokenCreated, AccessTokenItem, AccessTokenStatus } from '../../api/types'
 import { Card } from '../../components/Card'
-import { InfoBar } from '../../components/InfoBar'
+import { NoticeLayer } from '../../components/NoticeLayer'
 import { EmptyState, ErrorState, LoadingState, PageShell } from '../../components/PageShell'
 import { MOTION_DURATION, MOTION_EASE, useGsapScope } from '../../motion/useGsap'
 import { noticeMessage, type Notice } from '../../notice'
@@ -215,18 +215,7 @@ export default function TokensPage() {
 
   return (
     <PageShell>
-      {notice !== undefined && (
-        <InfoBar
-          severity={notice.severity}
-          title={notice.title}
-          description={notice.description}
-          meta={notice.meta}
-        >
-          <button type="button" className="btn btn-subtle btn-sm" onClick={() => setNotice(undefined)}>
-            关闭
-          </button>
-        </InfoBar>
-      )}
+      <NoticeLayer notice={notice} onDismiss={() => setNotice(undefined)} />
 
       <Card
         title="访问令牌"

@@ -151,12 +151,20 @@
   color: var(--text-secondary);
 }
 
-/* 接入清单容器：表格横向滚动时不挤压上方页签 */
+/* 接入清单容器：表格横向滚动时不挤压上方页签。
+ * 筛选行自带底边线与下内边距分隔内容，因此不再用 gap，避免分割线与表格之间出现双倍间距。 */
 .mcp-upstream-list {
   display: flex;
   flex-direction: column;
-  gap: var(--space-3);
+  gap: 0;
   min-width: 0;
+}
+
+/* 筛选行落在 flush 卡片体内（卡片自身无内边距）：补出与 .table-tools / 表格首列文字
+ * 相同的 12px 横向留白，左边缘与首列对齐，右侧也不贴边。 */
+.mcp-upstream-list > .filter-bar {
+  padding: 4px var(--space-3) var(--space-3);
+  border-bottom: 1px solid var(--border);
 }
 
 /* 目录分组：标题 / 计数 / 卡片网格三级层次 */

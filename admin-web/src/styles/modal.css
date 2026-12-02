@@ -48,7 +48,7 @@
   max-height: calc(100dvh - 96px);
   border: 1px solid var(--glass-border);
   border-radius: var(--radius-lg);
-  background: var(--glass-surface-strong);
+  background: var(--surface-modal);
   box-shadow: var(--glass-highlight), var(--glass-shadow);
   backdrop-filter: var(--glass-blur);
   -webkit-backdrop-filter: var(--glass-blur);
@@ -61,6 +61,7 @@
   gap: var(--space-3);
   padding: 14px var(--space-4);
   border-bottom: 1px solid var(--border);
+  background: var(--surface-modal-chrome);
 }
 
 .modal-head-text {
@@ -127,7 +128,7 @@
   gap: var(--space-2);
   padding: 10px var(--space-4);
   border-top: 1px solid var(--border);
-  background: var(--surface-subtle);
+  background: var(--surface-modal-chrome);
 }
 
 /* 窄屏：整屏贴满，正文独立滚动，避免横向溢出与键盘遮挡。 */
@@ -161,4 +162,22 @@
   .modal-panel {
     background: var(--surface-opaque);
   }
+}
+
+/* 弹窗内的只读/明细块与表单字段同属「向内压一档」的面：白块浮在面板上的层次感取消。
+ * .json-block 只是排版容器（自身无底色），其内的 .code-block 由下面两条覆盖；
+ * SQL 块保留强调色底，仍与非 SQL 块可区分。 */
+.modal-panel .detail-field,
+.modal-panel .code-block,
+.modal-panel .check-item {
+  background-color: var(--surface-field);
+}
+
+/* 本文件的规则加载晚于 token.css 的 .check-item:hover，hover 反馈要在这里补回来。 */
+.modal-panel .check-item:hover {
+  background-color: var(--surface-field-hover);
+}
+
+.modal-panel .code-block-sql {
+  background-color: var(--accent-subtle);
 }
