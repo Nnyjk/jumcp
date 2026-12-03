@@ -118,3 +118,45 @@ button.inline-link {
   background: transparent;
 }
 
+
+/* 页面级提示的浮层容器：调用方把 <InfoBar> portal 到这里（有打开的 <dialog> 时 portal 进 dialog，
+ * fixed 相对视口仍然成立），提示不再占据文档流，卡片与表格不会因此跳位。 */
+.notice-layer {
+  position: fixed;
+  top: 96px;
+  right: var(--space-5);
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  width: min(420px, calc(100vw - 2 * var(--space-5)));
+  pointer-events: none;
+}
+
+.notice-layer > * {
+  pointer-events: auto;
+}
+
+/* 间距由容器的 gap 负责，提示条自身不再带外边距。 */
+.notice-layer .infobar {
+  margin: 0;
+}
+
+/* 窄屏贴底：顶部已被标题栏与工具栏占满，横向铺满内容区宽度。 */
+@media (max-width: 900px) {
+  .notice-layer {
+    top: auto;
+    right: var(--space-4);
+    bottom: var(--space-4);
+    left: var(--space-4);
+    width: auto;
+  }
+
+  /* portal 进 <dialog> 的提示是 .modal 的直接子元素（.modal-panel 的兄弟）：整屏弹窗里页脚
+   * 贴底，浮层再贴底就会压住「重试 / 取消」。抬高一个页脚高度（padding 10px + 控件 32px ≈ 52px，
+   * 余 8px 间隙）让提示落在页脚之上；无页脚的弹窗只是略高于底边，仍完整可见。
+   * 限定 .modal > 作用域，页面级（body portal）浮层不受影响。 */
+  .modal > .notice-layer {
+    bottom: calc(var(--space-4) + 60px);
+  }
+}

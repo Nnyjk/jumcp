@@ -6,7 +6,7 @@ import type { ReviewQueueItem } from '../../api/types'
 import { LifecycleBadge, RiskBadge } from '../../components/Badge'
 import { Card } from '../../components/Card'
 import { DataTable, type DataTableColumn } from '../../components/DataTable'
-import { InfoBar } from '../../components/InfoBar'
+import { NoticeLayer } from '../../components/NoticeLayer'
 import { EmptyState, ErrorState, LoadingState } from '../../components/PageShell'
 import { SubmitConfirmDialog } from '../../components/SubmitConfirmDialog'
 import { DASH, formatDateTime, formatWaitSince } from '../../format'
@@ -30,7 +30,7 @@ type Dialog =
 export function ReviewQueuePanel() {
   const queryClient = useQueryClient()
   const { openDossier } = useAdminView()
-  const [notice, setNotice] = useState<Notice | null>(null)
+  const [notice, setNotice] = useState<Notice | undefined>(undefined)
   const [tab, setTab] = useState<QueueTab>('review')
   const [dialog, setDialog] = useState<Dialog>(null)
 
@@ -245,18 +245,7 @@ export function ReviewQueuePanel() {
 
   return (
     <>
-      {notice !== null && (
-        <InfoBar
-          severity={notice.severity}
-          title={notice.title}
-          description={notice.description}
-          meta={notice.meta}
-        >
-          <button type="button" className="btn btn-subtle btn-sm" onClick={() => setNotice(null)}>
-            关闭
-          </button>
-        </InfoBar>
-      )}
+      <NoticeLayer notice={notice} onDismiss={() => setNotice(undefined)} />
 
       <Card
         title={tab === 'review' ? '待审批' : '未提交草稿'}

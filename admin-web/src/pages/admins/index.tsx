@@ -7,7 +7,7 @@ import { Badge } from '../../components/Badge'
 import { Card } from '../../components/Card'
 import { ConfirmDialog } from '../../components/ConfirmDialog'
 import { DataTable, type DataTableColumn } from '../../components/DataTable'
-import { InfoBar } from '../../components/InfoBar'
+import { NoticeLayer } from '../../components/NoticeLayer'
 import { EmptyState, ErrorState, LoadingState, PageShell } from '../../components/PageShell'
 import { DASH, formatDateTime } from '../../format'
 import type { Notice } from '../../notice'
@@ -129,18 +129,7 @@ export default function AdminsPage() {
 
   return (
     <PageShell>
-      {notice !== undefined && (
-        <InfoBar
-          severity={notice.severity}
-          title={notice.title}
-          description={notice.description}
-          meta={notice.meta}
-        >
-          <button type="button" className="btn btn-subtle btn-sm" onClick={() => setNotice(undefined)}>
-            关闭
-          </button>
-        </InfoBar>
-      )}
+      <NoticeLayer notice={notice} onDismiss={() => setNotice(undefined)} />
 
       <Card
         title="管理账户"

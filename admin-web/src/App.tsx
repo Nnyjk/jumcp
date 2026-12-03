@@ -7,6 +7,7 @@ import { BackButton } from './components/BackButton'
 import { LoadingState } from './components/PageShell'
 import { Sidebar, type NavEntry } from './components/Sidebar'
 import { TitleBar } from './components/TitleBar'
+import { usePressFeedback } from './motion/usePressFeedback'
 import DashboardPage from './pages/dashboard'
 import LoginPage, { SessionSplash, SessionUnavailable } from './pages/login'
 import { AdminViewContext, VIEW_TITLE, useAdminViewStack } from './viewStack'
@@ -102,6 +103,8 @@ function AppGate() {
  */
 function AdminShell() {
   const { session, signOut } = useAuth()
+  // 管理台外壳内注册一次全局按压反馈；登录页不经过这里，因而不会加载按压动效。
+  usePressFeedback()
   // AppGate 已保证此处是已登录态；用户名只用于侧栏展示，不参与任何鉴权判断。
   const username = session.state === 'authenticated' ? session.actor.id : ''
   const location = useLocation()

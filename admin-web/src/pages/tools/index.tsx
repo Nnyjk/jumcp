@@ -17,6 +17,7 @@ import { Card } from '../../components/Card'
 import { DataTable, type DataTableColumn } from '../../components/DataTable'
 import { Modal } from '../../components/Modal'
 import { AuditScopeNote } from '../../components/ScopeNote'
+import { NoticeLayer } from '../../components/NoticeLayer'
 import { InfoBar } from '../../components/InfoBar'
 import { noticeFromError, type Notice } from '../../notice'
 import { EmptyState, ErrorState, LoadingState, PageShell } from '../../components/PageShell'
@@ -250,18 +251,7 @@ export default function ToolsPage({
 
   return (
     <PageShell>
-      {notice !== undefined && (
-        <InfoBar
-          severity={notice.severity}
-          title={notice.title}
-          description={notice.description}
-          meta={notice.meta}
-        >
-          <button type="button" className="btn btn-subtle btn-sm" onClick={() => setNotice(undefined)}>
-            关闭
-          </button>
-        </InfoBar>
-      )}
+      <NoticeLayer notice={notice} onDismiss={() => setNotice(undefined)} />
 
       <ToolFilterBar
         windowDays={windowDays}
