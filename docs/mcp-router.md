@@ -338,6 +338,11 @@ JSON-RPC 响应）。`initialize` 响应头里的 `Mcp-Session-Id` 会被记住�
 
 ## 6. 可见性、预算与调用解析
 
+- 生效预算 = `min(客户端声明, 角色 default_budget, tenant_budget_cap)`，再与进程常量
+  （常驻 2000 / schema 3000 / 结果累计 2500）取小；`< 800` 的预算在请求入口直接拒绝。
+  管理台展示的预算就是这一层实际执行的额度。
+- `_meta` 声明的会话 scope 缓存在进程内，但跟随令牌当下授权：令牌组被改小后下一次请求立即
+  作废并回落到令牌当前组；重新 `initialize` 且未声明 scope 时同样作废。
 - `tools/list` 与 `search_capabilities` 的可见集合 = 注册表可见能力 ∪ 组内暴露的上游工具。
 - 上游工具的可见性由组暴露矩阵决定（第一层整台授予 + 第二层逐工具 `inherit` / `include` / `exclude`），
   `scope.groups` 中**至少一个**组判定可见时才出现在 `tools/list` 并可被调用；没有组放行时与"不存在"同构。

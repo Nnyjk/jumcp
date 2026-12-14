@@ -221,6 +221,9 @@ impl TemplateRegistry {
     }
 
     /// 会话版本钉住：首调建立绑定；显式换版本即冲突。
+    ///
+    /// 只绑定真实存在的版本：`pins` 没有清除路径（进程重启才消失），一次非法 `version`
+    /// 如果先落库再校验，就会把这个身份对该模板的绑定永久钉在不存在的版本上。
     pub fn pin(
         &self,
         session_id: &str,
@@ -240,6 +243,10 @@ impl TemplateRegistry {
             return Ok(*pinned);
         }
         let chosen = requested.unwrap_or(current);
+        if chosen != current {
+            // 仅首绑需要验证；已钉住的会话在上面返回，换版本一律是冲突而不是"版本不存在"。
+            self.at_version(template_id, chosen)?;
+        }
         pins.insert(key, chosen);
         Ok(chosen)
     }

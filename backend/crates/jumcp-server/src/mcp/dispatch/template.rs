@@ -49,6 +49,7 @@ impl McpServer {
             return self.reject_tool_call(id, actor, &e, "db_run_template", context);
         }
         // 3. 会话版本钉住：键按身份派生，不同 agent 可以各自钉住同一模板的不同版本。
+        //    `pin` 只在版本真实存在时建立绑定（见 `TemplateRegistry::pin`）。
         let key = session_key(actor);
         let version = match registry.pin(&key, template_id, requested_version, current.version) {
             Ok(v) => v,
