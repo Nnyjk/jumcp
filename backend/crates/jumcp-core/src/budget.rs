@@ -116,19 +116,20 @@ impl BudgetLedger {
         &mut self,
         session_id: &str,
         incoming_tokens: i64,
+        budget: i64,
         policy: OverflowPolicy,
     ) -> BudgetCheckResult {
         let l = self.ledger(session_id).clone();
+        // `budget` 是该会话生效的注入预算（角色/租户/客户端声明取小），进程常量只是天花板。
+        let max_tokens = self.caps.max_schema_tokens.min(budget);
         let projected_count = l.schema_count + 1;
         let projected_tokens = l.schema_tokens + incoming_tokens;
-        if projected_count > self.caps.max_schema_count
-            || projected_tokens > self.caps.max_schema_tokens
-        {
+        if projected_count > self.caps.max_schema_count || projected_tokens > max_tokens {
             let suggestions = vec![
                 "缩小 X-MCP-Tool-Groups 或分页/摘要，不新增 schema 注入".to_string(),
                 format!(
-                    "当前 {} 个 schema/{} tokens 已达上限 {}/3000，可通过缩小 X-MCP-Tool-Groups 释放组索引预算",
-                    l.schema_count, l.schema_tokens, MAX_SCHEMA_COUNT
+                    "当前 {} 个 schema/{} tokens 已达上限 {}/{}，可通过缩小 X-MCP-Tool-Groups 释放组索引预算",
+                    l.schema_count, l.schema_tokens, MAX_SCHEMA_COUNT, max_tokens
                 ),
             ];
             if policy == OverflowPolicy::Truncate {
@@ -174,9 +175,11 @@ impl BudgetLedger {
     pub fn check_resident(
         &self,
         resident_tokens: i64,
+        budget: i64,
         policy: OverflowPolicy,
     ) -> Result<BudgetCheckResult, McpError> {
-        if resident_tokens <= self.caps.resident_limit {
+        let limit = self.caps.resident_limit.min(budget);
+        if resident_tokens <= limit {
             return Ok(BudgetCheckResult::ok(false));
         }
         if policy == OverflowPolicy::Truncate {
@@ -186,7 +189,7 @@ impl BudgetLedger {
         }
         Err(McpError::new(
             "MCP_BUDGET_EXCEEDED",
-            json!({"required": resident_tokens, "available": self.caps.resident_limit, "suggestions": ["减小 X-MCP-Tool-Groups 后重取 tools/list"]}),
+            json!({"required": resident_tokens, "available": limit, "suggestions": ["减小 X-MCP-Tool-Groups 后重取 tools/list"]}),
         ))
     }
 }
@@ -209,16 +212,32 @@ mod tests {
     fn resident_fail_vs_truncate() {
         let l = BudgetLedger::new(None);
         assert_eq!(
-            l.check_resident(2500, OverflowPolicy::Fail)
+            l.check_resident(2500, RESIDENT_TOTAL_LIMIT, OverflowPolicy::Fail)
                 .unwrap_err()
                 .code,
             "MCP_BUDGET_EXCEEDED"
         );
         assert!(
-            l.check_resident(2500, OverflowPolicy::Truncate)
+            l.check_resident(2500, RESIDENT_TOTAL_LIMIT, OverflowPolicy::Truncate)
                 .unwrap()
                 .allowed
         );
+    }
+    /// 声明的会话预算低于进程常量时以声明为准：1600 的会话在 1700 tokens 处就得拒绝。
+    #[test]
+    fn declared_budget_clamps_limits() {
+        let l = BudgetLedger::new(None);
+        assert!(
+            l.check_resident(RESIDENT_TOTAL_LIMIT, 1600, OverflowPolicy::Fail)
+                .is_err()
+        );
+        assert!(l.check_resident(1500, 1600, OverflowPolicy::Fail).is_ok());
+        let mut l = BudgetLedger::new(None);
+        assert!(
+            !l.check_schema("s", 1700, 1600, OverflowPolicy::Fail)
+                .allowed
+        );
+        assert!(l.check_schema("s", 2, 1600, OverflowPolicy::Fail).allowed);
     }
     #[test]
     fn summary_mode_after_cumulative() {

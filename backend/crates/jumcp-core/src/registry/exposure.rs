@@ -343,87 +343,88 @@ impl CapabilityStore {
         actor: impl IntoAuditOrigin,
     ) -> Result<Vec<Value>, McpError> {
         let origin = actor.into_audit_origin();
-        let before: HashMap<String, ToolRuleState> = self
-            .group_tool_rules_of(group)?
-            .into_iter()
-            .filter(|r| r.upstream_id == upstream_id)
-            .map(|r| (r.tool_name, r.state))
-            .collect();
-        let mut after = before.clone();
-        for (tool, state) in changes {
-            match state {
-                Some(state) => {
-                    after.insert(tool.clone(), *state);
-                }
-                None => {
-                    after.remove(tool);
-                }
-            }
-        }
-        let changed: Vec<(&String, Option<&ToolRuleState>, Option<&ToolRuleState>)> = after
-            .keys()
-            .chain(before.keys())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .filter(|tool| before.get(*tool) != after.get(*tool))
-            .map(|tool| (tool, before.get(tool), after.get(tool)))
-            .collect();
-        if changed.is_empty() {
-            return Ok(Vec::new());
-        }
-        if after.len() > GROUP_TOOL_RULE_MAX {
-            return Err(McpError::validation(format!(
-                "组 {group} 对上游 {upstream_id} 的工具规则超过上限 {GROUP_TOOL_RULE_MAX}（{} 条）",
-                after.len()
-            )));
-        }
-        {
+        // 读、上限判定与写在同一把连接锁、同一个事务里：上限检查必须看到串行化后的真实行数，
+        // 两个并发 PUT 各自"看到 120 条"再各写 5 条，会让计数越过上限。
+        // 事务提交后立刻释放连接锁（审计走另一条连接），不把审计 I/O 拖进持有期。
+        let (changes, rule_count) = {
             let conn = self.conn.lock().map_err(|_| McpError::lock())?;
             let tx = conn
                 .unchecked_transaction()
                 .map_err(|e| McpError::store(e.to_string()))?;
-            let now = now_iso();
-            {
-                let mut upsert = tx
-                    .prepare(
-                        "INSERT INTO mcp_group_tool_rules (group_code, upstream_id, tool_name, state, updated_at) VALUES (?1,?2,?3,?4,?5) ON CONFLICT(group_code, upstream_id, tool_name) DO UPDATE SET state=excluded.state, updated_at=excluded.updated_at",
-                    )
-                    .map_err(|e| McpError::store(e.to_string()))?;
-                let mut delete = tx
-                    .prepare(
-                        "DELETE FROM mcp_group_tool_rules WHERE group_code=?1 AND upstream_id=?2 AND tool_name=?3",
-                    )
-                    .map_err(|e| McpError::store(e.to_string()))?;
-                for (tool, _, next) in &changed {
-                    match next {
-                        Some(state) => upsert
-                            .execute(rusqlite::params![
-                                group,
-                                upstream_id,
-                                tool,
-                                state.as_str(),
-                                &now
-                            ])
-                            .map_err(|e| McpError::store(e.to_string()))?,
-                        None => delete
-                            .execute(rusqlite::params![group, upstream_id, tool])
-                            .map_err(|e| McpError::store(e.to_string()))?,
-                    };
+            let before: HashMap<String, ToolRuleState> = tool_rules_of(&tx, group, upstream_id)?;
+            let mut after = before.clone();
+            for (tool, state) in changes {
+                match state {
+                    Some(state) => {
+                        after.insert(tool.clone(), *state);
+                    }
+                    None => {
+                        after.remove(tool);
+                    }
                 }
             }
-            tx.commit().map_err(|e| McpError::store(e.to_string()))?;
-        }
-        let changes: Vec<Value> = changed
-            .iter()
-            .map(|(tool, before, after)| {
-                json!({
-                    "field": "tool_rule",
-                    "tool": tool,
-                    "before": before.map(|s| s.as_str()),
-                    "after": after.map(|s| s.as_str()),
+            let changed: Vec<(&String, Option<&ToolRuleState>, Option<&ToolRuleState>)> = after
+                .keys()
+                .chain(before.keys())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .filter(|tool| before.get(*tool) != after.get(*tool))
+                .map(|tool| (tool, before.get(tool), after.get(tool)))
+                .collect();
+            if changed.is_empty() {
+                return Ok(Vec::new());
+            }
+            if after.len() > GROUP_TOOL_RULE_MAX {
+                return Err(McpError::validation(format!(
+                    "组 {group} 对上游 {upstream_id} 的工具规则超过上限 {GROUP_TOOL_RULE_MAX}（{} 条）",
+                    after.len()
+                )));
+            }
+            {
+                let now = now_iso();
+                {
+                    let mut upsert = tx
+                        .prepare(
+                            "INSERT INTO mcp_group_tool_rules (group_code, upstream_id, tool_name, state, updated_at) VALUES (?1,?2,?3,?4,?5) ON CONFLICT(group_code, upstream_id, tool_name) DO UPDATE SET state=excluded.state, updated_at=excluded.updated_at",
+                        )
+                        .map_err(|e| McpError::store(e.to_string()))?;
+                    let mut delete = tx
+                        .prepare(
+                            "DELETE FROM mcp_group_tool_rules WHERE group_code=?1 AND upstream_id=?2 AND tool_name=?3",
+                        )
+                        .map_err(|e| McpError::store(e.to_string()))?;
+                    for (tool, _, next) in &changed {
+                        match next {
+                            Some(state) => upsert
+                                .execute(rusqlite::params![
+                                    group,
+                                    upstream_id,
+                                    tool,
+                                    state.as_str(),
+                                    &now
+                                ])
+                                .map_err(|e| McpError::store(e.to_string()))?,
+                            None => delete
+                                .execute(rusqlite::params![group, upstream_id, tool])
+                                .map_err(|e| McpError::store(e.to_string()))?,
+                        };
+                    }
+                }
+                tx.commit().map_err(|e| McpError::store(e.to_string()))?;
+            }
+            let changes: Vec<Value> = changed
+                .iter()
+                .map(|(tool, before, after)| {
+                    json!({
+                        "field": "tool_rule",
+                        "tool": tool,
+                        "before": before.map(|s| s.as_str()),
+                        "after": after.map(|s| s.as_str()),
+                    })
                 })
-            })
-            .collect();
+                .collect();
+            (changes, after.len())
+        };
         self.write_admin_audit(
             AdminChange::new("group", group, "group_tool_rules")
                 .with_origin(origin)
@@ -431,7 +432,7 @@ impl CapabilityStore {
                 .with_data(json!({
                     "group": group,
                     "upstream_id": upstream_id,
-                    "rule_count": after.len()
+                    "rule_count": rule_count
                 })),
         )?;
         Ok(changes)
@@ -459,6 +460,34 @@ impl CapabilityStore {
             .map_err(|e| McpError::store(e.to_string()))?;
         Ok((grants, rules))
     }
+}
+
+/// 同组同上游的现有规则；调用方必须已持有连接锁（`conn` 可以是事务句柄）。
+///
+/// `apply_group_tool_rules` 用它把"读现有规则 → 判上限 → 写"收进同一个事务。
+fn tool_rules_of(
+    conn: &rusqlite::Connection,
+    group: &str,
+    upstream_id: &str,
+) -> Result<HashMap<String, ToolRuleState>, McpError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT tool_name, state FROM mcp_group_tool_rules WHERE group_code=?1 AND upstream_id=?2",
+        )
+        .map_err(|e| McpError::store(e.to_string()))?;
+    let mapped = stmt
+        .query_map(rusqlite::params![group, upstream_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(|e| McpError::store(e.to_string()))?;
+    let mut out = HashMap::new();
+    for row in mapped {
+        let (tool, raw) = row.map_err(|e| McpError::store(e.to_string()))?;
+        let state = ToolRuleState::parse(&raw)
+            .ok_or_else(|| McpError::store(format!("group tool rule state 非法: {raw}")))?;
+        out.insert(tool, state);
+    }
+    Ok(out)
 }
 
 fn row_to_rule(row: &Row) -> rusqlite::Result<GroupToolRule> {

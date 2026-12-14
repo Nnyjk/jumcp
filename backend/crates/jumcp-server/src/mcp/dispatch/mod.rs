@@ -165,6 +165,13 @@ impl McpServer {
             .and_then(|guard| guard.get(&key).cloned())
     }
 
+    /// 丢弃该身份的 `_meta` 会话 scope（令牌授权变化、或重新 initialize 未声明时）。
+    fn forget_session_scope(&self, actor: &Actor) {
+        if let Ok(mut guard) = self.session_scope.lock() {
+            guard.remove(&session_scope_key(actor));
+        }
+    }
+
     /// HTTP 入口的 scope 选择：`X-MCP-Tool-Groups` > 该身份的 `_meta` 会话 scope > 角色默认。
     ///
     /// 为什么"角色默认"要在这里按 `actor` 解析，而不是交给 `require_scope()`：后者的 scope
@@ -180,7 +187,11 @@ impl McpServer {
             return self.service.scope_from_headers(actor, headers);
         }
         if let Some(scope) = self.session_scope(actor) {
-            return Ok(scope);
+            if scope_within_actor(actor, &scope) {
+                return Ok(scope);
+            }
+            // 令牌组在 initialize 之后被改小：缓存已不代表当前授权，作废后按当前令牌重新解析。
+            self.forget_session_scope(actor);
         }
         // 角色默认：必须用合并后的策略，否则管理面新增组的授权对"没带头的请求"不生效。
         let policy = self.service.effective_policy()?;
@@ -197,6 +208,9 @@ impl McpServer {
     /// 时生效；越界仍按租户模式判定（strict 直接拒绝，不裁剪）。
     fn apply_meta_scope(&self, params: &Value, actor: &Actor) -> Result<(), McpError> {
         let Some(meta) = params.get("_meta") else {
+            // 没有声明的 initialize 必须清掉上一次的缓存：否则客户端重连也收不回管理员
+            // 已撤销的组，越权 scope 会一直生效到进程重启。
+            self.forget_session_scope(actor);
             return Ok(());
         };
         let declares = meta
@@ -204,6 +218,7 @@ impl McpServer {
             .and_then(|m| m.as_object())
             .is_some_and(|m| m.contains_key("groups") || m.contains_key("toolBudget"));
         if !declares {
+            self.forget_session_scope(actor);
             return Ok(());
         }
         let request = GroupRequest {
@@ -370,7 +385,16 @@ fn session_scope_key(actor: &Actor) -> String {
     if actor.token_id.is_empty() {
         actor.actor_id.clone()
     } else {
-        format!("token:{}", actor.token_id)
+        format!("token:{}:{}", actor.token_id, actor.role)
+    }
+}
+
+/// 缓存的会话 scope 是否仍在当前授权内：令牌组被收窄后必须作废，否则管理员撤销的组
+/// 会一直生效到进程重启。无 token 的身份（stdio/测试）没有可比的硬上限，保持原样。
+fn scope_within_actor(actor: &Actor, scope: &EffectiveScope) -> bool {
+    match &actor.allowed_groups {
+        Some(allowed) => scope.groups.iter().all(|g| allowed.contains(g)),
+        None => true,
     }
 }
 

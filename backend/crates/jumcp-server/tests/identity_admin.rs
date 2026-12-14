@@ -18,7 +18,7 @@ use axum::http::{Request, StatusCode, header};
 use jumcp_core::audit::AuditLog;
 use jumcp_core::budget::BudgetCaps;
 use jumcp_core::config::{AgentTokens, GroupDef, RoleDef, Settings, TenantPolicy};
-use jumcp_core::entry::EffectiveScope;
+use jumcp_core::entry::{Actor, EffectiveScope};
 use jumcp_core::registry::CapabilityStore;
 use jumcp_core::template::TemplateRegistry;
 use jumcp_server::admin::AdminState;
@@ -806,6 +806,85 @@ async fn meta_scope_applies_when_header_absent() {
         denied["error"]["data"]["mcp_code"],
         json!("MCP_GROUP_FORBIDDEN"),
         "{denied}"
+    );
+}
+
+/// 令牌组被收窄后，`initialize` 缓存的 scope 必须立刻作废。
+///
+/// 缓存是进程内状态，没有别的失效路径：不做这一步，管理员撤销的组会一直可用到进程重启。
+#[tokio::test]
+async fn narrowed_token_groups_invalidate_session_scope() {
+    let h = harness();
+    let token = h
+        .store
+        .list_access_tokens()
+        .expect("tokens")
+        .into_iter()
+        .find(|t| t.caller == "agent-admin")
+        .expect("admin token");
+    let init = mcp(
+        &h.app,
+        Some(ADMIN_TOKEN),
+        rpc(
+            "initialize",
+            json!({"_meta": {"mcp": {"groups": ["basic", "admin"]}}}),
+        ),
+    )
+    .await;
+    assert_eq!(init["error"], Value::Null, "{init}");
+    let before = tools_list(&h.app, ADMIN_TOKEN).await;
+    assert!(
+        before
+            .iter()
+            .any(|n| ADMIN_TOOL_NAMES.contains(&n.as_str())),
+        "_meta 声明的 admin 组应生效: {before:?}"
+    );
+
+    h.store
+        .update_access_token(
+            &token.id,
+            None,
+            Some(&["db.read.core".to_string()]),
+            None,
+            &Actor::agent("default", "agent-alice", "admin"),
+        )
+        .expect("收窄令牌组");
+
+    let after = tools_list(&h.app, ADMIN_TOKEN).await;
+    assert!(
+        !after.iter().any(|n| ADMIN_TOOL_NAMES.contains(&n.as_str())),
+        "令牌组被收窄后维护工具必须立即不可见: {after:?}"
+    );
+}
+
+/// 重新 `initialize` 且不带 `_meta` 时，上一次声明的会话 scope 必须清除并回落到令牌当前组。
+#[tokio::test]
+async fn reinitialize_without_meta_clears_session_scope() {
+    let h = harness();
+    publish_capability(&h, "cap.core", "db.read.core");
+    publish_capability(&h, "cap.analytics", "db.read.analytics");
+    let init = mcp(
+        &h.app,
+        Some(ANALYST_TOKEN),
+        rpc(
+            "initialize",
+            json!({"_meta": {"mcp": {"groups": ["basic", "db.read.core"]}}}),
+        ),
+    )
+    .await;
+    assert_eq!(init["error"], Value::Null, "{init}");
+    let narrowed = tools_list(&h.app, ANALYST_TOKEN).await;
+    assert!(
+        !narrowed.contains(&"cap.analytics".to_string()),
+        "_meta 收窄后 analytics 不得可见: {narrowed:?}"
+    );
+
+    let reinit = mcp(&h.app, Some(ANALYST_TOKEN), rpc("initialize", json!({}))).await;
+    assert_eq!(reinit["error"], Value::Null, "{reinit}");
+    let widened = tools_list(&h.app, ANALYST_TOKEN).await;
+    assert!(
+        widened.contains(&"cap.analytics".to_string()),
+        "重连未声明 scope 时必须清掉旧缓存: {widened:?}"
     );
 }
 
