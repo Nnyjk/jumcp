@@ -36,7 +36,7 @@ impl McpServer {
         // 组索引本身也计入常驻预算。
         let index_tokens = estimate_tokens(&json!(view.groups));
         let resident = self.service.resident_tokens(kept) + index_tokens;
-        match self.service.check_resident(resident) {
+        match self.service.check_resident(resident, scope.budget) {
             Ok(result) if result.detail.get("truncated").is_some() => {
                 // truncate（显式开启）：只保留常驻工具，丢弃的能力组必须回显。
                 let resident_only: Vec<Value> =
@@ -237,7 +237,7 @@ impl McpServer {
                 let key = crate::service::session_key(actor);
                 // 预算查询本身失败是存储/锁错误，必须原样上抛：把它当"预算耗尽"
                 // 会把治理面的坏状态伪装成用量问题，调用方永远查不到根因。
-                let budget = match self.service.check_schema(&key, cost) {
+                let budget = match self.service.check_schema(&key, cost, scope.budget) {
                     Ok(result) => result,
                     Err(e) => return err_tool(id, &e),
                 };

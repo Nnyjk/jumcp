@@ -203,9 +203,16 @@ impl Service {
     }
 
     /// 常驻预算判定：默认 fail；truncate 显式开启才返回带标记的结果。
-    pub fn check_resident(&self, resident_tokens: i64) -> Result<BudgetCheckResult, McpError> {
+    ///
+    /// `budget` 是本次请求的 `EffectiveScope.budget`（角色默认 / 租户上限 / 客户端声明取小），
+    /// 与进程常量取小后生效：常量是天花板，声明才是这个身份实际拿到的额度。
+    pub fn check_resident(
+        &self,
+        resident_tokens: i64,
+        budget: i64,
+    ) -> Result<BudgetCheckResult, McpError> {
         let ledger = self.budget.lock().map_err(|_| McpError::lock())?;
-        ledger.check_resident(resident_tokens, self.overflow_policy())
+        ledger.check_resident(resident_tokens, budget, self.overflow_policy())
     }
 
     /// schema 预算预检：`session_key` 是请求身份派生出的会话键（见 `session_key`），
@@ -214,9 +221,10 @@ impl Service {
         &self,
         session_key: &str,
         incoming_tokens: i64,
+        budget: i64,
     ) -> Result<BudgetCheckResult, McpError> {
         let mut ledger = self.budget.lock().map_err(|_| McpError::lock())?;
-        Ok(ledger.check_schema(session_key, incoming_tokens, self.overflow_policy()))
+        Ok(ledger.check_schema(session_key, incoming_tokens, budget, self.overflow_policy()))
     }
 
     pub fn record_schema(&self, session_key: &str, token_cost: i64) -> Result<(), McpError> {
