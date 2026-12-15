@@ -134,12 +134,13 @@ impl StdioTransport {
                 "MCP_UPSTREAM_UNREACHABLE",
                 format!("stdio 上游启动失败: {e}"),
             )
+            .broken()
         })?;
         let stdin = child.stdin.take().ok_or_else(|| {
-            UpstreamFailure::error(&def.id, "MCP_UPSTREAM_ERROR", "stdio 上游缺少 stdin")
+            UpstreamFailure::error(&def.id, "MCP_UPSTREAM_ERROR", "stdio 上游缺少 stdin").broken()
         })?;
         let stdout = child.stdout.take().ok_or_else(|| {
-            UpstreamFailure::error(&def.id, "MCP_UPSTREAM_ERROR", "stdio 上游缺少 stdout")
+            UpstreamFailure::error(&def.id, "MCP_UPSTREAM_ERROR", "stdio 上游缺少 stdout").broken()
         })?;
         Ok(Self {
             io: AsyncMutex::new(StdioIo {
@@ -229,7 +230,8 @@ impl StdioTransport {
                     &self.upstream_id,
                     "MCP_UPSTREAM_UNREACHABLE",
                     "stdio 上游已退出（stdout EOF）",
-                ));
+                )
+                .broken());
             }
             let Ok(text) = std::str::from_utf8(&buf) else {
                 continue;
@@ -251,5 +253,6 @@ impl StdioTransport {
             "MCP_UPSTREAM_UNREACHABLE",
             format!("stdio 上游 IO 失败: {error}"),
         )
+        .broken()
     }
 }
