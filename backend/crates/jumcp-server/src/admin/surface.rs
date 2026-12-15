@@ -11,6 +11,16 @@ pub(super) async fn health(State(state): State<AdminState>) -> Json<Value> {
     Json(crate::service::health_report(&state.service))
 }
 
+/// `GET /admin/audit/verify`：即时重算审计链（`/health` 用 60 秒缓存，这里不受缓存影响）。
+pub(super) async fn audit_verify(State(state): State<AdminState>) -> Json<Value> {
+    let (chain, detail) = state.service.verify_chain_now();
+    let mut body = json!({"audit_chain": chain});
+    if !detail.is_null() {
+        body["audit_chain_detail"] = detail;
+    }
+    Json(body)
+}
+
 pub(super) async fn audit_events(
     State(state): State<AdminState>,
     Query(raw): Query<HashMap<String, String>>,

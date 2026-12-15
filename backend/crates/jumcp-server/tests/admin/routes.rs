@@ -108,7 +108,12 @@ async fn routes_are_documented() {
             .iter()
             .any(|(method, path)| *method == "DELETE" && *path == "/admin/admins/{id}")
     );
-    assert_eq!(table.len(), 50);
+    assert!(
+        table
+            .iter()
+            .any(|(method, path)| *method == "GET" && *path == "/admin/audit/verify")
+    );
+    assert_eq!(table.len(), 51);
 }
 
 /// 未配置传输密钥时必须是 503 + 专用错误码：前端据此隐藏"密文提交"而不是报通用 500。
