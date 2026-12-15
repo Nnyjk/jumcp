@@ -785,6 +785,23 @@ impl CapabilityStore {
         Ok(value)
     }
 
+    /// 同 [`Self::audited_write`]，但一次提交可以产生多条 `admin_change` 审计。
+    pub(crate) fn audited_write_many<T>(
+        &self,
+        body: impl FnOnce(&rusqlite::Connection) -> Result<(T, Vec<AdminChange>), McpError>,
+    ) -> Result<T, McpError> {
+        let mut conn = self.conn.lock().map_err(|_| McpError::lock())?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| McpError::store(e.to_string()))?;
+        let (value, changes) = body(&tx)?;
+        for change in changes {
+            self.write_admin_audit(change)?;
+        }
+        tx.commit().map_err(|e| McpError::store(e.to_string()))?;
+        Ok(value)
+    }
+
     pub(crate) fn write_admin_audit(&self, change: AdminChange) -> Result<(), McpError> {
         // 治理事件不得匿名：actor 为空说明调用点漏传身份，宁可整条拒绝也不写“未认证调用方”。
         if change.actor.trim().is_empty() {
