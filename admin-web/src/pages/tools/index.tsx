@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { gsap } from 'gsap'
-import { useSearchParams } from 'react-router-dom'
+import { Link, useLocation, useSearchParams } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { fetchToolStats } from '../../api/admin'
 import { groupLabel, indexGroups, useGroupsQuery } from '../../api/queries'
@@ -28,35 +28,43 @@ import {
   toolGroupLabel as groupCodeLabel,
   visibilityText,
 } from '../../labels'
-import { useAdminView } from '../../viewStack'
+import { EntityLink } from '../../components/EntityLink'
+import { paths } from '../../navigation'
+import { WINDOW_OPTIONS } from '../../constants'
 import { CreateCapabilityForm } from './CreateCapabilityForm'
 import { ToolFilterBar } from './ToolFilterBar'
-import { SOURCE_OPTIONS, filterTools } from './toolFormat'
+import { HEALTH_OPTIONS, RISK_OPTIONS, SOURCE_OPTIONS, filterTools } from './toolFormat'
 
 
-export default function ToolsPage({
-  initialGroup,
-  onOpenDossier,
-}: {
-  /** 操作视图入口带来的预设组过滤（组维护「查看能力」）；路由页仍兼容读取 ?group。 */
-  initialGroup?: string | undefined
-  onOpenDossier?: ((id: string) => void) | undefined
-}) {
+export default function ToolsPage() {
   const queryClient = useQueryClient()
-  const [searchParams] = useSearchParams()
-  const { openDossier } = useAdminView()
-  const [windowDays, setWindowDays] = useState(7)
-  const [tab, setTab] = useState<ToolSource>('managed')
-  const [health, setHealth] = useState<'' | ToolHealth>('')
+  const location = useLocation()
+  const [searchParams, setSearchParams] = useSearchParams()
+  /** 分栏、时间窗与全部筛选条件都在 URL 里：从组页/审计页跳进来或刷新都能还原同一屏。 */
+  const tab: ToolSource = searchParams.get('tab') === 'builtin' ? 'builtin' : 'managed'
+  const windowParam = Number(searchParams.get('window'))
+  const windowDays = (WINDOW_OPTIONS as readonly number[]).includes(windowParam) ? windowParam : 7
+  const healthParam = searchParams.get('health') ?? ''
+  const health: '' | ToolHealth = HEALTH_OPTIONS.some((option) => option.value === healthParam)
+    ? (healthParam as '' | ToolHealth)
+    : ''
+  const riskParam = searchParams.get('risk') ?? ''
+  const risk: '' | CapabilityRisk = RISK_OPTIONS.some((option) => option.value === riskParam)
+    ? (riskParam as '' | CapabilityRisk)
+    : ''
+  const category = searchParams.get('category') ?? ''
+  const status = searchParams.get('status') ?? ''
+  const groupFilter = searchParams.get('group') ?? ''
   const [q, setQ] = useState('')
-  const [risk, setRisk] = useState<'' | CapabilityRisk>('')
-  const [category, setCategory] = useState('')
   const [createOpen, setCreateOpen] = useState(false)
   const [notice, setNotice] = useState<Notice | undefined>(undefined)
-  /** 组过滤是页内状态：只调整 content 区内容，不写 URL。初始值兼容旧深链 ?group。 */
-  const [groupFilter, setGroupFilter] = useState(
-    () => initialGroup ?? searchParams.get('group') ?? '',
-  )
+
+  const setParam = (key: string, value: string | number) => {
+    const next = new URLSearchParams(searchParams)
+    if (value === '') next.delete(key)
+    else next.set(key, String(value))
+    setSearchParams(next, { replace: true })
+  }
 
   const statsQuery = useQuery({
     queryKey: ['tool-stats', windowDays],
@@ -72,24 +80,46 @@ export default function ToolsPage({
   const managedCount = allTools.length - builtinCount
 
   const rows = useMemo(
-    () => filterTools(allTools, { source: tab, health, risk, category, group: groupFilter, q }, groupIndex),
-    [allTools, tab, health, risk, category, q, groupFilter, groupIndex],
+    () =>
+      filterTools(
+        allTools,
+        {
+          source: tab,
+          health,
+          risk,
+          category,
+          group: groupFilter,
+          // 内置工具没有生命周期字段，分栏切到内置时忽略残留的 status，避免整表为空。
+          status: tab === 'managed' ? status : '',
+          q,
+        },
+        groupIndex,
+      ),
+    [allTools, tab, health, risk, category, q, groupFilter, status, groupIndex],
   )
 
-  /** 清空筛选：筛选条按钮与空态里的「清空筛选」共用同一份重置动作。 */
+  /** 切换数据源：生命周期只对受管能力有意义，切栏时一并清掉，防止隐藏筛选继续生效。 */
+  const switchTab = (next: 'builtin' | 'managed') => {
+    const params = new URLSearchParams(searchParams)
+    params.delete('status')
+    if (next === 'builtin') params.set('tab', 'builtin')
+    else params.delete('tab')
+    setSearchParams(params, { replace: true })
+  }
+
+  /** 清空筛选：保留分栏与时间窗，只清掉维度筛选；筛选条按钮与空态里的「清空筛选」共用。 */
   const clearFilters = () => {
-    setHealth('')
-    setRisk('')
-    setCategory('')
+    const next = new URLSearchParams(searchParams)
+    for (const key of ['group', 'status', 'health', 'risk', 'category']) next.delete(key)
+    setSearchParams(next, { replace: true })
     setQ('')
-    setGroupFilter('')
   }
 
   /**
    * 内容区重播：筛选签名变化后延迟 160ms（输入过程中不打断）再重放一次淡入。
    * contentKey 初始为 undefined：首屏不重播，避免与 PageShell 的页面入场动画叠加。
    */
-  const filterSignature = `${tab}|${windowDays}|${health}|${risk}|${category}|${groupFilter}|${q}`
+  const filterSignature = `${tab}|${windowDays}|${health}|${risk}|${category}|${groupFilter}|${status}|${q}`
   const lastSignature = useRef(filterSignature)
   const [contentKey, setContentKey] = useState<string | undefined>(undefined)
   useEffect(() => {
@@ -126,7 +156,9 @@ export default function ToolsPage({
       width: '200px',
       cell: (row) => (
         <span className="cell-stack">
-          <span>{row.id}</span>
+          <EntityLink kind="capability" id={row.id} title={row.id}>
+            {row.id}
+          </EntityLink>
           <span className="cell-sub">
             {TOOL_KIND_LABEL[row.kind] ?? row.kind}
             {row.version === null ? '' : ` · v${row.version}`}
@@ -196,9 +228,13 @@ export default function ToolsPage({
         row.group === '' ? (
           DASH
         ) : (
-          <span title={groupCodeLabel(row.group, groupLabel(groupIndex, row.group))}>
+          <EntityLink
+            kind="group"
+            id={row.group}
+            title={groupCodeLabel(row.group, groupLabel(groupIndex, row.group))}
+          >
             {groupCodeLabel(row.group, groupLabel(groupIndex, row.group))}
-          </span>
+          </EntityLink>
         ),
     },
     {
@@ -235,16 +271,14 @@ export default function ToolsPage({
       width: '76px',
       sticky: true,
       cell: (row) => (
-        <button
-          type="button"
+        <Link
           className="btn btn-secondary btn-sm"
-          onClick={() =>
-            onOpenDossier === undefined ? openDossier({ id: row.id }) : onOpenDossier(row.id)
-          }
+          to={paths.capability(row.id)}
+          state={{ from: location.pathname + location.search }}
           aria-label={`查看 ${row.id} 能力档案`}
         >
           详情
-        </button>
+        </Link>
       ),
     },
   ]
@@ -255,15 +289,18 @@ export default function ToolsPage({
 
       <ToolFilterBar
         windowDays={windowDays}
-        onWindowDaysChange={setWindowDays}
+        onWindowDaysChange={(days) => setParam('window', days)}
         health={health}
-        onHealthChange={setHealth}
+        onHealthChange={(value) => setParam('health', value)}
         risk={risk}
-        onRiskChange={setRisk}
+        onRiskChange={(value) => setParam('risk', value)}
         category={category}
-        onCategoryChange={setCategory}
+        onCategoryChange={(value) => setParam('category', value)}
+        status={status}
+        onStatusChange={(value) => setParam('status', value)}
+        statusEnabled={tab === 'managed'}
         groupFilter={groupFilter}
-        onGroupFilterChange={setGroupFilter}
+        onGroupFilterChange={(value) => setParam('group', value)}
         q={q}
         onQueryChange={setQ}
         groups={groups}
@@ -299,7 +336,7 @@ export default function ToolsPage({
                   key={option.value}
                   type="button"
                   aria-pressed={tab === option.value}
-                  onClick={() => setTab(option.value)}
+                  onClick={() => switchTab(option.value)}
                 >
                   {option.label}{' '}
                   <span className="segmented-count">
@@ -341,7 +378,9 @@ export default function ToolsPage({
           )}
           {allTools.length > 0 && rows.length === 0 && (
             <EmptyState
-              hint={`「${tab === 'builtin' ? '内置工具' : '受管能力'}」下没有符合健康/风险/组/搜索条件的记录。`}
+              hint={`「${tab === 'builtin' ? '内置工具' : '受管能力'}」下没有符合${
+                tab === 'managed' ? '健康/风险/生命周期/组/搜索' : '健康/风险/组/搜索'
+              }条件的记录。`}
               action={
                 <button
                   type="button"
@@ -376,7 +415,7 @@ export default function ToolsPage({
           <CreateCapabilityForm
             onCreated={(created) => {
               setCreateOpen(false)
-              setTab('managed')
+              setParam('tab', '')
               setNotice({
                 severity: 'success',
                 title: '草案已创建',
