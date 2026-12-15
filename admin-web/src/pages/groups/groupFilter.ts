@@ -38,6 +38,16 @@ export function filterToQuery(filter: GroupFilter): GroupQuery {
   }
 }
 
+/** 深链边界：只接受已知来源值，未知 `?source=` 忽略，避免把非法枚举发给后端。 */
+export function filterFromParams(params: URLSearchParams): GroupFilter {
+  const source = params.get('source') ?? ''
+  return {
+    q: params.get('q') ?? '',
+    source: SOURCE_OPTIONS.some((option) => option.value === source) ? (source as GroupFilter['source']) : '',
+    role: params.get('role') ?? '',
+  }
+}
+
 function countText(value: unknown): string {
   return typeof value === 'number' || typeof value === 'string' ? String(value) : '—'
 }

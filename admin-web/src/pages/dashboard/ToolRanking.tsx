@@ -3,6 +3,7 @@ import type { ToolStatsRow } from '../../api/types'
 import { Card } from '../../components/Card'
 import { EmptyState, ErrorState, LoadingState } from '../../components/PageShell'
 import { formatPercent } from '../../format'
+import { EntityLink } from '../../components/EntityLink'
 import { MOTION_DURATION, MOTION_EASE } from '../../motion/useGsap'
 import { useListMotion } from './useListMotion'
 
@@ -65,9 +66,9 @@ export function ToolRanking({
                 const failureShare = row.calls > 0 ? (row.failure / row.calls) * 100 : 0
                 return (
                   <li key={row.id} className="rank-item">
-                    <span className="rank-id" title={row.id}>
+                    <EntityLink kind="capability" id={row.id} className="rank-id">
                       {row.id}
-                    </span>
+                    </EntityLink>
                     <div
                       className="rank-track"
                       title={`calls=${row.calls} · success=${row.success} · failure=${row.failure}`}

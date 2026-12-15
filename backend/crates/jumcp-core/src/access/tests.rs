@@ -251,6 +251,24 @@ fn bootstrap_imports_only_once_and_tokens_still_work() {
         vec!["admin".to_string()],
         "引导令牌只拿角色的 default_groups，不隐式补 basic"
     );
+
+    // 管理员删光令牌后重启：静态凭据不得被复活。
+    for token in s.list_access_tokens().unwrap() {
+        s.revoke_access_token(&token.id, &actor()).unwrap();
+    }
+    let s2 = s;
+    assert_eq!(
+        s2.import_bootstrap_tokens(principals.principals(), &policy)
+            .unwrap(),
+        0,
+        "已导入过的静态凭据不得再次导入"
+    );
+    assert!(
+        s2.authenticate_access_token("tok_agent_admin_000001")
+            .unwrap()
+            .is_none(),
+        "撤销后的引导令牌仍不可用"
+    );
 }
 
 #[test]
@@ -356,4 +374,28 @@ fn create_without_audit_is_rejected_and_persists_nothing() {
         .unwrap_err();
     assert_eq!(e.code, "MCP_AUDIT_ERROR");
     assert_eq!(s.access_token_total().unwrap(), 0);
+}
+
+#[test]
+fn audit_failure_rolls_back_token_reissue() {
+    let audit = std::sync::Arc::new(crate::audit::AuditLog::open(":memory:").unwrap());
+    let s = CapabilityStore::open(":memory:", Some(audit.clone())).unwrap();
+    let issued = s.create_access_token(&new_token("v1"), &actor()).unwrap();
+    let before = audit.query(None).unwrap().len();
+
+    let mut anonymous = actor();
+    anonymous.actor_id.clear();
+    let e = s
+        .reissue_access_token(&issued.record.id, &anonymous)
+        .unwrap_err();
+    assert_eq!(e.code, "MCP_AUDIT_ERROR");
+
+    assert!(
+        s.authenticate_access_token(&issued.token)
+            .unwrap()
+            .is_some(),
+        "审计失败时 token_hash 不得被改写"
+    );
+    assert_eq!(s.access_token_total().unwrap(), 1);
+    assert_eq!(audit.query(None).unwrap().len(), before);
 }

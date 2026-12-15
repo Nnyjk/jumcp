@@ -13,6 +13,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// 模板结果缓存条数上限：缓存不含身份维度，必须有硬上限防止高基数参数拖垮内存。
+const CACHE_MAX_ENTRIES: usize = 512;
+
 /// 运行期可见的模板记录（已编译）。
 #[derive(Debug, Clone)]
 pub struct TemplateRecord {
@@ -257,19 +260,23 @@ impl TemplateRegistry {
         version: i64,
         params_hash: &str,
     ) -> Option<Value> {
-        let cache = self.cache.lock().ok()?;
+        let mut cache = self.cache.lock().ok()?;
         let key = CacheKey {
             template_id: template_id.to_string(),
             version,
             params_hash: params_hash.to_string(),
         };
-        let entry = cache.get(&key)?;
-        if entry.stored_at.elapsed() >= entry.ttl {
+        let expired = cache
+            .get(&key)
+            .is_some_and(|entry| entry.stored_at.elapsed() >= entry.ttl);
+        if expired {
+            cache.remove(&key);
             return None;
         }
-        Some(entry.value.clone())
+        cache.get(&key).map(|entry| entry.value.clone())
     }
 
+    /// 写缓存：TTL 上限 300s；过期项顺手清掉，满额按 `stored_at` 淘汰最旧项。
     pub fn cache_store(
         &self,
         template_id: &str,
@@ -284,12 +291,23 @@ impl TemplateRegistry {
         let Ok(mut cache) = self.cache.lock() else {
             return;
         };
+        cache.retain(|_, entry| entry.stored_at.elapsed() < entry.ttl);
+        let key = CacheKey {
+            template_id: template_id.to_string(),
+            version,
+            params_hash: params_hash.to_string(),
+        };
+        if !cache.contains_key(&key) && cache.len() >= CACHE_MAX_ENTRIES {
+            let oldest = cache
+                .iter()
+                .min_by_key(|(_, entry)| entry.stored_at)
+                .map(|(key, _)| key.clone());
+            if let Some(oldest) = oldest {
+                cache.remove(&oldest);
+            }
+        }
         cache.insert(
-            CacheKey {
-                template_id: template_id.to_string(),
-                version,
-                params_hash: params_hash.to_string(),
-            },
+            key,
             CacheEntry {
                 value,
                 stored_at: Instant::now(),
@@ -308,4 +326,34 @@ fn not_found(id: &str, successor: Option<String>) -> McpError {
         obj.insert("successor_id".into(), json!(s));
     }
     McpError::new("MCP_CAPABILITY_NOT_FOUND", data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_lookup_removes_expired_entry() {
+        let registry = TemplateRegistry::new(Arc::new(
+            CapabilityStore::open(":memory:", None).expect("store"),
+        ));
+        let key = CacheKey {
+            template_id: "t".into(),
+            version: 1,
+            params_hash: "h".into(),
+        };
+        registry.cache.lock().expect("lock").insert(
+            key,
+            CacheEntry {
+                value: json!({"a": 1}),
+                stored_at: Instant::now() - Duration::from_secs(120),
+                ttl: Duration::from_secs(60),
+            },
+        );
+        assert!(registry.cache_lookup("t", 1, "h").is_none());
+        assert!(
+            registry.cache.lock().expect("lock").is_empty(),
+            "过期项必须在读取时删除"
+        );
+    }
 }

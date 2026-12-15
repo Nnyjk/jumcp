@@ -86,6 +86,14 @@ impl CapabilityStore {
 
     pub fn managed_group(&self, code: &str) -> Result<Option<ManagedGroup>, McpError> {
         let conn = self.conn.lock().map_err(|_| McpError::lock())?;
+        Self::managed_group_on(&conn, code)
+    }
+
+    /// 在调用方已持有的连接/事务上读管理组（供 `audited_write` 闭包内复用）。
+    fn managed_group_on(
+        conn: &rusqlite::Connection,
+        code: &str,
+    ) -> Result<Option<ManagedGroup>, McpError> {
         let mut stmt = conn
             .prepare("SELECT name, display_name, priority, min_budget, roles_json, updated_at FROM groups WHERE name=?")
             .map_err(|e| McpError::store(e.to_string()))?;
@@ -99,8 +107,11 @@ impl CapabilityStore {
         Ok(rows.into_iter().next())
     }
 
-    fn require_managed_group(&self, code: &str) -> Result<ManagedGroup, McpError> {
-        self.managed_group(code)?
+    fn require_managed_group_on(
+        conn: &rusqlite::Connection,
+        code: &str,
+    ) -> Result<ManagedGroup, McpError> {
+        Self::managed_group_on(conn, code)?
             .ok_or_else(|| McpError::new("MCP_GROUP_NOT_FOUND", json!({"group": code})))
     }
 
@@ -112,9 +123,8 @@ impl CapabilityStore {
     ) -> Result<ManagedGroup, McpError> {
         let origin = actor.into_audit_origin();
         group.validate()?;
-        {
-            let conn = self.conn.lock().map_err(|_| McpError::lock())?;
-            let exists: i64 = conn
+        self.audited_write(|tx| {
+            let exists: i64 = tx
                 .query_row(
                     "SELECT COUNT(*) FROM groups WHERE name=?",
                     [&group.code],
@@ -129,24 +139,22 @@ impl CapabilityStore {
             }
             let roles = serde_json::to_string(&group.roles)
                 .map_err(|e| McpError::store(format!("roles 序列化失败: {e}")))?;
-            conn.execute(
+            tx.execute(
                 "INSERT INTO groups (name, display_name, priority, min_budget, roles_json, updated_at) VALUES (?1,?2,?3,?4,?5,?6)",
                 rusqlite::params![group.code, group.name, group.priority, group.min_budget, roles, now_iso()],
             )
             .map_err(|e| McpError::store(e.to_string()))?;
-        }
-        let created = self.require_managed_group(&group.code)?;
-        self.write_admin_audit(
-            AdminChange::new("group", &created.code, "group_create")
+            let created = Self::require_managed_group_on(tx, &group.code)?;
+            let change = AdminChange::new("group", &created.code, "group_create")
                 .with_origin(origin)
                 .with_changes(field_changes(
                     &json!({}),
                     &created.to_value(),
                     GROUP_CHANGE_FIELDS,
                 ))
-                .with_data(json!({"group": created.to_value()})),
-        )?;
-        Ok(created)
+                .with_data(json!({"group": created.to_value()}));
+            Ok((created, Some(change)))
+        })
     }
 
     /// 修改管理组：不存在 → 404；数值/角色由 `ManagedGroup::validate` 判定。
@@ -159,16 +167,15 @@ impl CapabilityStore {
     ) -> Result<ManagedGroup, McpError> {
         let origin = actor.into_audit_origin();
         group.validate()?;
-        let before = self.require_managed_group(&group.code)?;
-        let changes = field_changes(&before.to_value(), &group.to_value(), GROUP_CHANGE_FIELDS);
-        if changes.is_empty() {
-            return Ok(before);
-        }
-        {
-            let conn = self.conn.lock().map_err(|_| McpError::lock())?;
+        self.audited_write(|tx| {
+            let before = Self::require_managed_group_on(tx, &group.code)?;
+            let changes = field_changes(&before.to_value(), &group.to_value(), GROUP_CHANGE_FIELDS);
+            if changes.is_empty() {
+                return Ok((before, None));
+            }
             let roles = serde_json::to_string(&group.roles)
                 .map_err(|e| McpError::store(format!("roles 序列化失败: {e}")))?;
-            let changed = conn
+            let changed = tx
                 .execute(
                     "UPDATE groups SET display_name=?1, priority=?2, min_budget=?3, roles_json=?4, updated_at=?5 WHERE name=?6",
                     rusqlite::params![group.name, group.priority, group.min_budget, roles, now_iso(), group.code],
@@ -180,15 +187,13 @@ impl CapabilityStore {
                     json!({"group": group.code}),
                 ));
             }
-        }
-        let after = self.require_managed_group(&group.code)?;
-        self.write_admin_audit(
-            AdminChange::new("group", &after.code, "group_update")
+            let after = Self::require_managed_group_on(tx, &group.code)?;
+            let change = AdminChange::new("group", &after.code, "group_update")
                 .with_origin(origin)
                 .with_changes(changes)
-                .with_data(json!({"group": after.to_value()})),
-        )?;
-        Ok(after)
+                .with_data(json!({"group": after.to_value()}));
+            Ok((after, Some(change)))
+        })
     }
 
     /// 删除管理组：仍有能力、未撤销令牌或组暴露矩阵引用 → 409（带各项计数）。
@@ -207,18 +212,17 @@ impl CapabilityStore {
                 json!({"group": code, "reserved": crate::config::RESERVED_GROUP_NAMES}),
             ));
         }
-        let before = self.require_managed_group(code)?;
-        {
-            let conn = self.conn.lock().map_err(|_| McpError::lock())?;
-            let used: i64 = conn
+        self.audited_write(|tx| {
+            let before = Self::require_managed_group_on(tx, code)?;
+            let used: i64 = tx
                 .query_row(
                     "SELECT COUNT(*) FROM capabilities WHERE group_name=?",
                     [code],
                     |r| r.get(0),
                 )
                 .map_err(|e| McpError::store(e.to_string()))?;
-            let token_used = crate::access::group_token_count_locked(&conn, code)?;
-            let (upstream_grants, tool_rules) = self.group_exposure_refs(&conn, code)?;
+            let token_used = crate::access::group_token_count_locked(tx, code)?;
+            let (upstream_grants, tool_rules) = self.group_exposure_refs(tx, code)?;
             if used > 0 || token_used > 0 || upstream_grants > 0 || tool_rules > 0 {
                 return Err(McpError::new(
                     "MCP_GROUP_IN_USE",
@@ -231,23 +235,22 @@ impl CapabilityStore {
                     }),
                 ));
             }
-            let changed = conn
+            let changed = tx
                 .execute("DELETE FROM groups WHERE name=?", [code])
                 .map_err(|e| McpError::store(e.to_string()))?;
             if changed == 0 {
                 return Err(McpError::new("MCP_GROUP_NOT_FOUND", json!({"group": code})));
             }
-        }
-        self.write_admin_audit(
-            AdminChange::new("group", code, "group_delete")
+            let change = AdminChange::new("group", code, "group_delete")
                 .with_origin(origin)
                 .with_changes(field_changes(
                     &before.to_value(),
                     &json!({}),
                     GROUP_CHANGE_FIELDS,
                 ))
-                .with_data(json!({"group": before.to_value()})),
-        )
+                .with_data(json!({"group": before.to_value()}));
+            Ok(((), Some(change)))
+        })
     }
 
     /// 单个组的 capability 引用数（全部状态，包括 draft/deprecated）。

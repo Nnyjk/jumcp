@@ -11,7 +11,7 @@ mod principals;
 mod tenant;
 
 pub use principals::{AgentPrincipal, AgentTokens, constant_time_eq, is_principal_id};
-pub use tenant::{GroupDef, RoleDef, TenantPolicy};
+pub use tenant::{GroupDef, MIN_BUDGET, RoleDef, TenantPolicy};
 
 #[cfg(test)]
 mod tests;
@@ -103,8 +103,8 @@ pub struct Settings {
     /// 非空时启动期必须存在且含 `index.html`（fail-closed，见 [`validate_web_dir`]）。
     pub web_dir: String,
     /// MCP 面静态令牌清单（JUMCP_AGENT_TOKENS="agent_id:role:token,..."）。
-    /// 只在 `access_tokens` 为空时一次性导入成引导令牌；HTTP `/mcp` 的身份一律由库里的
-    /// access token 派生，这里不参与请求鉴权。
+    /// 只在首次启动一次性导入成引导令牌（`registry_meta` 记录已导入，删光令牌后重启不复活）；
+    /// HTTP `/mcp` 的身份一律由库里的 access token 派生，这里不参与请求鉴权。
     pub agent_tokens: AgentTokens,
     /// 静态客户端平铺阈值：可见 kind=tool 能力数 ≤ 阈值时直接平铺；0 表示禁用平铺。
     pub flatten_threshold: i64,
@@ -209,10 +209,17 @@ impl Settings {
         if !transport_raw.trim().is_empty() {
             s.transport_key = Some(SecretKey::parse(&transport_raw).map_err(|e| e.to_string())?);
         }
-        if Path::new(&s.config_file).exists() {
-            let text = std::fs::read_to_string(&s.config_file).map_err(|e| e.to_string())?;
-            s.policy = toml::from_str(&text).map_err(|e| format!("TOML 解析失败: {e}"))?;
+        let policy_path = Path::new(&s.config_file);
+        if !policy_path.is_file() {
+            return Err(format!(
+                "策略配置文件不存在或不是文件: {}（JUMCP_MCP_CONFIG_FILE）",
+                s.config_file
+            ));
         }
+        let text = std::fs::read_to_string(policy_path)
+            .map_err(|e| format!("读取策略配置文件失败 {}: {e}", s.config_file))?;
+        s.policy = toml::from_str(&text)
+            .map_err(|e| format!("策略配置文件 TOML 解析失败 {}: {e}", s.config_file))?;
         s.validate()?;
         Ok(s)
     }

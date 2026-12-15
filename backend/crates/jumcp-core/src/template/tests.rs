@@ -250,6 +250,22 @@ fn empty_string_becomes_null_by_default() {
 }
 
 #[test]
+fn cache_is_bounded_and_evicts_oldest() {
+    let store = Arc::new(CapabilityStore::open(":memory:", None).unwrap());
+    let reg = TemplateRegistry::new(store);
+    for version in 0..512 {
+        reg.cache_store("t", version, "h", json!({"v": version}), 60);
+    }
+    assert_eq!(reg.cache_lookup("t", 0, "h"), Some(json!({"v": 0})));
+    reg.cache_store("t", 512, "h", json!({"v": 512}), 60);
+    assert!(
+        reg.cache_lookup("t", 0, "h").is_none(),
+        "满额后最旧项被淘汰"
+    );
+    assert_eq!(reg.cache_lookup("t", 512, "h"), Some(json!({"v": 512})));
+}
+
+#[test]
 fn cache_ttl_zero_disables_cache() {
     let store = Arc::new(CapabilityStore::open(":memory:", None).unwrap());
     let reg = TemplateRegistry::new(store);

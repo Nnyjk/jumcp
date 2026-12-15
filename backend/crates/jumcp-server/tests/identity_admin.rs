@@ -353,13 +353,11 @@ async fn mcp_without_valid_token_is_unauthorized() {
             "鉴权失败不得返回工具清单（不得回落默认身份）: {resp}"
         );
     }
-    // 拒绝本身要进审计链，且不借用 analyst 人格。
+    // 未认证拒绝不写审计（否则匿名刷 token 就能线性放大审计写入），更不得借用 analyst 人格。
     let events = audit_events(&h, "policy_decision").await;
-    assert!(!events.is_empty(), "未授权访问必须写 policy_decision");
     assert!(
-        events.iter().all(|e| e.actor["role"] != json!("analyst")),
-        "匿名主体不得被记成 analyst: {:?}",
-        events.iter().map(|e| &e.actor).collect::<Vec<_>>()
+        events.is_empty(),
+        "未认证拒绝不应写 policy_decision: {events:?}"
     );
 }
 

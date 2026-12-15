@@ -25,7 +25,8 @@ import { NoticeLayer } from '../../components/NoticeLayer'
 import { EmptyState, ErrorState, LoadingState, PageShell } from '../../components/PageShell'
 import { TabBar, TabPanel } from '../../components/TabBar'
 import type { Notice } from '../../notice'
-import { useAdminView, type DossierTab } from '../../viewStack'
+import { EntityLink } from '../../components/EntityLink'
+import { useBackTarget, type DossierTab } from '../../navigation'
 import { ApprovalTab } from './ApprovalTab'
 import { AuditTab } from './AuditTab'
 import { OverviewTab } from './OverviewTab'
@@ -39,8 +40,6 @@ import {
 
 export default function CapabilityDossierPage() {
   const { id = '' } = useParams()
-  const [searchParams] = useSearchParams()
-  const { openTools } = useAdminView()
 
   if (id === '') {
     return (
@@ -52,30 +51,24 @@ export default function CapabilityDossierPage() {
     )
   }
 
-  return (
-    <CapabilityDossier
-      id={id}
-      initialTab={TAB_KEYS.find((key) => key === searchParams.get('tab')) ?? 'overview'}
-      onBack={() => openTools()}
-    />
-  )
+  return <CapabilityDossier id={id} />
 }
 
-
-export function CapabilityDossier({
-  id,
-  initialTab = 'overview',
-  onBack,
-  backLabel = '返回工具台账',
-}: {
-  id: string
-  initialTab?: DossierTab | undefined
-  /** 返回上一页：视图内是视图栈，路由直访时是工具台账视图。 */
-  onBack: () => void
-  backLabel?: string | undefined
-}) {
+function CapabilityDossier({ id }: { id: string }) {
   const queryClient = useQueryClient()
-  const [tab, setTab] = useState<DossierTab>(initialTab)
+  const [searchParams, setSearchParams] = useSearchParams()
+  const back = useBackTarget('/tools')
+  const tabParam = searchParams.get('tab')
+  const tab: DossierTab = TAB_KEYS.some((key) => key === tabParam)
+    ? (tabParam as DossierTab)
+    : 'overview'
+  /** 分栏写 URL：刷新、分享与浏览器后退都停在同一个分栏，不再依赖内存视图栈。 */
+  const setTab = (next: DossierTab) => {
+    const params = new URLSearchParams(searchParams)
+    if (next === 'overview') params.delete('tab')
+    else params.set('tab', next)
+    setSearchParams(params, { replace: true })
+  }
   const [windowDays, setWindowDays] = useState<number>(7)
   const [notice, setNotice] = useState<Notice | undefined>(undefined)
 
@@ -137,7 +130,7 @@ export function CapabilityDossier({
   if (detailQuery.isPending || (detailQuery.isError && notFound && statsQuery.isPending)) {
     return (
       <PageShell>
-        <BackButton label={backLabel} onClick={onBack} />
+        <BackButton label={back.label} onClick={back.onClick} />
         <LoadingState rows={8} label="正在加载能力档案" />
       </PageShell>
     )
@@ -146,7 +139,7 @@ export function CapabilityDossier({
   if (detailQuery.isError && !notFound) {
     return (
       <PageShell>
-        <BackButton label={backLabel} onClick={onBack} />
+        <BackButton label={back.label} onClick={back.onClick} />
         <Card title="能力档案">
           <ErrorState error={detailQuery.error} />
         </Card>
@@ -157,7 +150,7 @@ export function CapabilityDossier({
   if (detail === undefined && row === undefined && !detailQuery.isPending) {
     return (
       <PageShell>
-        <BackButton label={backLabel} onClick={onBack} />
+        <BackButton label={back.label} onClick={back.onClick} />
         <Card title="能力档案">
           <EmptyState hint="暂无该能力数据。能力清单与工具统计中均未检索到此 ID，请确认链接有效性。" />
         </Card>
@@ -167,7 +160,7 @@ export function CapabilityDossier({
 
   return (
     <PageShell>
-      <BackButton label={backLabel} onClick={onBack} />
+      <BackButton label={back.label} onClick={back.onClick} />
 
       <NoticeLayer notice={notice} onDismiss={() => setNotice(undefined)} />
 
@@ -195,7 +188,11 @@ export function CapabilityDossier({
                 ? DASH
                 : group === 'basic'
                   ? '基础'
-                  : (groupInfo?.name ?? group)}
+                  : (
+                    <EntityLink kind="group" id={group}>
+                      {groupInfo?.name ?? group}
+                    </EntityLink>
+                  )}
             </DetailField>
             <DetailField label="版本" mono>
               {version === undefined || version === null ? DASH : `v${version}`}

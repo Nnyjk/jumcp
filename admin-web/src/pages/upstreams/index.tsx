@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react'
 import { gsap } from 'gsap'
+import { useSearchParams } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   deleteUpstream,
@@ -21,6 +22,7 @@ import { TabBar, TabPanel, type TabItem } from '../../components/TabBar'
 import { formatDateTime } from '../../format'
 import { UPSTREAM_CATEGORY_LABEL, UPSTREAM_STATUS_LABEL, UPSTREAM_TRANSPORT_LABEL } from '../../labels'
 import { noticeFromError, type Notice } from '../../notice'
+import { EntityLink } from '../../components/EntityLink'
 import { UpstreamToolsModal } from './UpstreamToolsModal'
 import { CatalogTab } from './CatalogTab'
 import { Field } from '../../components/Field'
@@ -33,6 +35,9 @@ import {
 } from './upstreamTools'
 
 type UpstreamTab = 'list' | 'catalog'
+type UpstreamFilter = { q: string; category: string; status: string }
+
+const EMPTY_UPSTREAM_FILTER: UpstreamFilter = { q: '', category: '', status: '' }
 
 const TABS: TabItem<UpstreamTab>[] = [
   { key: 'list', label: '接入清单' },
@@ -41,13 +46,38 @@ const TABS: TabItem<UpstreamTab>[] = [
 
 export default function UpstreamsPage() {
   const queryClient = useQueryClient()
-  const [tab, setTab] = useState<UpstreamTab>('list')
+  const [searchParams, setSearchParams] = useSearchParams()
+  // 安装目录是独立分栏而不是另一条路由：`?tab=catalog` 让 /mcp-install 旧链接落到同一屏。
+  const tab: UpstreamTab = searchParams.get('tab') === 'catalog' ? 'catalog' : 'list'
+  const setTab = (next: UpstreamTab) => {
+    const params = new URLSearchParams(searchParams)
+    if (next === 'list') params.delete('tab')
+    else params.set('tab', next)
+    setSearchParams(params, { replace: true })
+  }
   const [notice, setNotice] = useState<Notice | undefined>(undefined)
   const [editor, setEditor] = useState<EditorTarget | null>(null)
   const [toolsTarget, setToolsTarget] = useState<UpstreamItem | null>(null)
   const [deleteTarget, setDeleteTarget] = useState<UpstreamItem | null>(null)
   const [deleteError, setDeleteError] = useState<unknown>(undefined)
-  const [filter, setFilter] = useState({ q: '', category: '', status: '' })
+  const filter = useMemo<UpstreamFilter>(
+    () => ({
+      q: searchParams.get('q') ?? '',
+      category: searchParams.get('category') ?? '',
+      status: searchParams.get('status') ?? '',
+    }),
+    [searchParams],
+  )
+  const setFilter = (next: UpstreamFilter | ((previous: UpstreamFilter) => UpstreamFilter)) => {
+    const value = typeof next === 'function' ? next(filter) : next
+    const params = new URLSearchParams(searchParams)
+    const values = { q: value.q.trim(), category: value.category, status: value.status }
+    for (const [key, entry] of Object.entries(values)) {
+      if (entry === '') params.delete(key)
+      else params.set(key, entry)
+    }
+    setSearchParams(params, { replace: true })
+  }
 
   const upstreamsQuery = useQuery({
     queryKey: UPSTREAMS_KEY,
@@ -153,7 +183,9 @@ export default function UpstreamsPage() {
       width: '180px',
       cell: (row) => (
         <span className="cell-stack">
-          <span>{row.name}</span>
+          <EntityLink kind="upstream" id={row.id} title={`${row.name} · ${row.id}`}>
+            {row.name}
+          </EntityLink>
           <span className="cell-sub mono">{row.id}</span>
         </span>
       ),
@@ -361,7 +393,7 @@ export default function UpstreamsPage() {
                     <button
                       type="button"
                       className="btn btn-secondary"
-                      onClick={() => setFilter({ q: '', category: '', status: '' })}
+                      onClick={() => setFilter(EMPTY_UPSTREAM_FILTER)}
                       disabled={!filterActive}
                     >
                       清空筛选
@@ -377,7 +409,7 @@ export default function UpstreamsPage() {
                         <button
                           type="button"
                           className="btn btn-secondary"
-                          onClick={() => setFilter({ q: '', category: '', status: '' })}
+                          onClick={() => setFilter(EMPTY_UPSTREAM_FILTER)}
                         >
                           清空筛选
                         </button>

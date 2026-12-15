@@ -23,6 +23,7 @@ import { InfoBar } from '../../components/InfoBar'
 import { Modal } from '../../components/Modal'
 import { EmptyState, ErrorState, LoadingState } from '../../components/PageShell'
 import { AuditDetail } from '../../components/AuditDetail'
+import { EntityLink } from '../../components/EntityLink'
 import { MOTION_DURATION, MOTION_EASE, useGsapScope } from '../../motion/useGsap'
 import { WINDOW_OPTIONS } from '../../constants'
 import { gsap } from 'gsap'
@@ -196,9 +197,11 @@ export function OverviewTab({
               {formatDateTime(detail?.definition_updated_at)}
             </DetailField>
             <DetailField label="替代能力" mono>
-              {detail?.successor_id === undefined || detail.successor_id === ''
-                ? DASH
-                : detail.successor_id}
+              {detail?.successor_id === undefined || detail.successor_id === '' ? (
+                DASH
+              ) : (
+                <EntityLink kind="capability" id={detail.successor_id} />
+              )}
             </DetailField>
           </DetailGrid>
           {!readOnly && lifecycle === 'published' && (detail?.discoverable === false || detail?.callable === false) && (

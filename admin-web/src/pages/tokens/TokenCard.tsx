@@ -1,9 +1,11 @@
 import type { AccessTokenItem, GroupItem, RoleItem } from '../../api/types'
+import { Link } from 'react-router-dom'
 import { Badge } from '../../components/Badge'
 import { DASH, dashText, formatDateTime } from '../../format'
 import { groupLabel, roleLabel } from '../../api/queries'
 import { STATUS_TONE, TOKEN_STATUS_LABEL } from '../../labels'
-import { useAdminView } from '../../viewStack'
+import { EntityLink } from '../../components/EntityLink'
+import { paths } from '../../navigation'
 
 export function TokenCard({
   item,
@@ -24,12 +26,15 @@ export function TokenCard({
   onRevoke: () => void
   onDelete: () => void
 }) {
-  const { openAudit } = useAdminView()
   return (
     <article className="token-card">
       <header className="token-card-head">
         <div className="token-card-title">
-          <strong>{item.name}</strong>
+          <strong>
+            <EntityLink kind="token" id={item.id} title="查看令牌详情">
+              {item.name}
+            </EntityLink>
+          </strong>
         </div>
         <Badge tone={STATUS_TONE[item.status] ?? 'neutral'} title={item.status} dot>
           {TOKEN_STATUS_LABEL[item.status] ?? item.status}
@@ -119,13 +124,13 @@ export function TokenCard({
           >
             MCP 接入
           </button>
-          <button
-            type="button"
+          <Link
+            to={paths.audit({ token_id: item.id })}
             className="btn btn-secondary btn-sm"
-            onClick={() => openAudit({ tokenId: item.id })}
+            title="在审计页按该令牌筛选调用记录"
           >
             查看调用
-          </button>
+          </Link>
           {item.status === 'active' ? (
             <button type="button" className="btn btn-danger btn-sm" onClick={onRevoke}>
               撤销

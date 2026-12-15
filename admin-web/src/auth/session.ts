@@ -15,7 +15,7 @@ export interface AuthValue {
   signOut: () => Promise<void>
 }
 
-/** 与 `viewStack.ts` 同样放在非组件文件里，组件文件只导出组件（react-refresh 要求）。 */
+/** 单独放在非组件模块里，组件文件只导出组件（react-refresh 要求）。 */
 export const AuthContext = createContext<AuthValue | undefined>(undefined)
 
 export function useAuth(): AuthValue {

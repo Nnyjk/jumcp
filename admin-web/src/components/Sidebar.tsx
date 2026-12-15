@@ -21,7 +21,6 @@ export function Sidebar({
   collapsed,
   username,
   onToggleCollapsed,
-  onNavigate,
   onSignOut,
 }: {
   items: NavEntry[]
@@ -29,8 +28,6 @@ export function Sidebar({
   /** 当前登录账户名（来自会话 actor.id）：只读展示，不代表可切换身份。 */
   username: string
   onToggleCollapsed: () => void
-  /** 点击导航即离开操作视图，回到该路由的页面。 */
-  onNavigate: () => void
   /** 吊销会话后回登录页；由 App 注入，侧栏不直接依赖 auth 模块。 */
   onSignOut: () => void
 }) {
@@ -79,7 +76,6 @@ export function Sidebar({
             end={item.to === '/'}
             data-label={item.label}
             className={({ isActive }) => (isActive ? 'nav-link nav-link-active' : 'nav-link')}
-            onClick={onNavigate}
           >
             <span className="nav-icon">
               <Icon name={item.icon} size={20} />

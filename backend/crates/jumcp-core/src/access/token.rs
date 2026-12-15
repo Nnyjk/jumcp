@@ -342,12 +342,11 @@ impl CapabilityStore {
         let created_at = now_iso();
         let groups_json = encode_list(&new.groups)?;
         let expires_at = new.expires_at.clone().unwrap_or_default();
-        let mut id = new_token_id();
-        {
-            let conn = self.db().lock().map_err(|_| McpError::lock())?;
+        let record = self.audited_write(|tx| {
+            let mut id = new_token_id();
             let mut stored = false;
             for _ in 0..5 {
-                let result = conn.execute(
+                let result = tx.execute(
                     &format!(
                         "INSERT INTO access_tokens ({COLUMNS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,1,?10,?11,?12,'','')"
                     ),
@@ -375,7 +374,7 @@ impl CapabilityStore {
                     Err(rusqlite::Error::SqliteFailure(e, _))
                         if e.code == rusqlite::ErrorCode::ConstraintViolation =>
                     {
-                        let taken: i64 = conn
+                        let taken: i64 = tx
                             .query_row(
                                 "SELECT COUNT(*) FROM access_tokens WHERE id=?",
                                 [&id],
@@ -396,12 +395,9 @@ impl CapabilityStore {
             if !stored {
                 return Err(McpError::store("令牌 ID 生成冲突".to_string()));
             }
-        }
-        let record = self
-            .get_access_token(&id)?
-            .ok_or_else(|| McpError::store("create_access_token 后记录缺失".to_string()))?;
-        self.write_admin_audit(
-            AdminChange::new("token", &id, "token_create")
+            let record = Self::access_token_on(tx, &id)?
+                .ok_or_else(|| McpError::store("create_access_token 后记录缺失".to_string()))?;
+            let change = AdminChange::new("token", &id, "token_create")
                 .with_origin(actor.into_audit_origin())
                 .with_data(json!({
                     "name": record.name,
@@ -411,8 +407,9 @@ impl CapabilityStore {
                     "caller": record.caller,
                     "expires_at": null_if_empty(&record.expires_at),
                     "token_prefix": record.token_prefix
-                })),
-        )?;
+                }));
+            Ok((record, Some(change)))
+        })?;
         Ok(IssuedAccessToken { token, record })
     }
 
@@ -427,30 +424,28 @@ impl CapabilityStore {
         actor: &crate::entry::Actor,
     ) -> Result<IssuedAccessToken, McpError> {
         self.audit_required("审计未启用，令牌重新签发拒绝")?;
-        let record = self
-            .get_access_token(id)?
-            .ok_or_else(|| McpError::new("MCP_TOKEN_NOT_FOUND", json!({"token_id": id})))?;
-        let status = record.status();
-        if status != TOKEN_STATUS_ACTIVE {
-            return Err(McpError::new(
-                "MCP_STATE_TRANSITION_INVALID",
-                json!({
-                    "token_id": id,
-                    "status": status,
-                    "hint": "只有未撤销且未过期的令牌可以重新签发"
-                }),
-            ));
-        }
         let token = format!(
             "{TOKEN_PLAINTEXT_PREFIX}{}",
             crate::secret::random_hex(32).expect("系统随机源不可用")
         );
         let hash = sha256_hex(&token);
         let prefix = display_prefix(&token);
-        {
-            let conn = self.db().lock().map_err(|_| McpError::lock())?;
+        let record = self.audited_write(|tx| {
+            let record = Self::access_token_on(tx, id)?
+                .ok_or_else(|| McpError::new("MCP_TOKEN_NOT_FOUND", json!({"token_id": id})))?;
+            let status = record.status();
+            if status != TOKEN_STATUS_ACTIVE {
+                return Err(McpError::new(
+                    "MCP_STATE_TRANSITION_INVALID",
+                    json!({
+                        "token_id": id,
+                        "status": status,
+                        "hint": "只有未撤销且未过期的令牌可以重新签发"
+                    }),
+                ));
+            }
             // 条件更新挡住"检查后、更新前被并发撤销"的窗口。
-            let changed = conn
+            let changed = tx
                 .execute(
                     "UPDATE access_tokens SET token_hash=?, token_prefix=?, enabled=1, last_used_at='' \
                      WHERE id=? AND revoked_at=''",
@@ -463,12 +458,9 @@ impl CapabilityStore {
                     json!({"token_id": id, "hint": "令牌状态已变化，请刷新后重试"}),
                 ));
             }
-        }
-        let updated = self
-            .get_access_token(id)?
-            .ok_or_else(|| McpError::store("reissue_access_token 后记录缺失".to_string()))?;
-        self.write_admin_audit(
-            AdminChange::new("token", id, "token_reissue")
+            let updated = Self::access_token_on(tx, id)?
+                .ok_or_else(|| McpError::store("reissue_access_token 后记录缺失".to_string()))?;
+            let change = AdminChange::new("token", id, "token_reissue")
                 .with_origin(actor.into_audit_origin())
                 .with_data(json!({
                     "name": updated.name,
@@ -478,12 +470,10 @@ impl CapabilityStore {
                     "caller": updated.caller,
                     "expires_at": null_if_empty(&updated.expires_at),
                     "token_prefix": updated.token_prefix
-                })),
-        )?;
-        Ok(IssuedAccessToken {
-            token,
-            record: updated,
-        })
+                }));
+            Ok((updated, Some(change)))
+        })?;
+        Ok(IssuedAccessToken { token, record })
     }
 
     /// 修改令牌的非凭据字段：`name` / `groups` / `expires_at`，只改明确给出的项。
@@ -500,126 +490,153 @@ impl CapabilityStore {
         actor: &crate::entry::Actor,
     ) -> Result<AccessTokenRecord, McpError> {
         self.audit_required("审计未启用，令牌修改拒绝")?;
-        let before = self
-            .get_access_token(id)?
-            .ok_or_else(|| McpError::new("MCP_TOKEN_NOT_FOUND", json!({"token_id": id})))?;
-        let status = before.status();
-        if status != TOKEN_STATUS_ACTIVE {
-            return Err(McpError::new(
-                "MCP_STATE_TRANSITION_INVALID",
-                json!({
-                    "token_id": id,
-                    "status": status,
-                    "hint": "只有未撤销且未过期的令牌可以修改"
-                }),
-            ));
-        }
-        let name = match name {
-            Some(name) => {
-                let name = name.trim();
-                let len = name.chars().count();
-                if len == 0 || len > TOKEN_FIELD_MAX {
-                    return Err(McpError::new(
-                        "MCP_VALIDATION_ERROR",
-                        json!({"field": "name", "min": 1, "max": TOKEN_FIELD_MAX, "len": len}),
-                    ));
-                }
-                name.to_string()
-            }
-            None => before.name.clone(),
-        };
-        let groups = match groups {
-            Some(groups) => {
-                if groups.is_empty() {
-                    return Err(McpError::new(
-                        "MCP_VALIDATION_ERROR",
-                        json!({"field": "groups", "hint": "groups 不能为空"}),
-                    ));
-                }
-                groups.to_vec()
-            }
-            None => before.groups.clone(),
-        };
-        let expires_at = match expires_at {
-            None => before.expires_at.clone(),
-            Some(None) => String::new(),
-            Some(Some(raw)) => {
-                let raw = raw.trim().to_string();
-                if raw.is_empty() {
-                    String::new()
-                } else {
-                    let Some(at) = parse_rfc3339(&raw) else {
-                        return Err(McpError::new(
-                            "MCP_VALIDATION_ERROR",
-                            json!({"field": "expires_at", "hint": "必须是 RFC3339 时间", "value": raw}),
-                        ));
-                    };
-                    if at <= Utc::now() {
-                        return Err(McpError::new(
-                            "MCP_VALIDATION_ERROR",
-                            json!({"field": "expires_at", "hint": "过期时间必须晚于当前时间", "value": raw}),
-                        ));
-                    }
-                    raw
-                }
-            }
-        };
-        let before_value = json!({
-            "name": before.name,
-            "groups": before.groups,
-            "expires_at": null_if_empty(&before.expires_at)
-        });
-        let after_value = json!({
-            "name": name,
-            "groups": groups,
-            "expires_at": null_if_empty(&expires_at)
-        });
-        let changes = crate::registry::field_changes(
-            &before_value,
-            &after_value,
-            &["name", "groups", "expires_at"],
-        );
-        let encoded = encode_list(&groups)?;
-        {
-            let conn = self.db().lock().map_err(|_| McpError::lock())?;
-            let changed = conn
-                .execute(
-                    "UPDATE access_tokens SET name=?1, groups_json=?2, expires_at=?3 WHERE id=?4 AND revoked_at=''",
-                    rusqlite::params![name, encoded, expires_at, id],
-                )
-                .map_err(|e| McpError::store(e.to_string()))?;
-            if changed == 0 {
+        self.audited_write(|tx| {
+            let before = Self::access_token_on(tx, id)?
+                .ok_or_else(|| McpError::new("MCP_TOKEN_NOT_FOUND", json!({"token_id": id})))?;
+            let status = before.status();
+            if status != TOKEN_STATUS_ACTIVE {
                 return Err(McpError::new(
                     "MCP_STATE_TRANSITION_INVALID",
-                    json!({"token_id": id, "hint": "令牌状态已变化，请刷新后重试"}),
+                    json!({
+                        "token_id": id,
+                        "status": status,
+                        "hint": "只有未撤销且未过期的令牌可以修改"
+                    }),
                 ));
             }
-        }
-        let updated = self
-            .get_access_token(id)?
-            .ok_or_else(|| McpError::store("update_access_token 后记录缺失".to_string()))?;
-        if changes.is_empty() {
-            return Ok(updated);
-        }
-        self.write_admin_audit(
-            AdminChange::new("token", id, "token_update")
-                .with_origin(actor.into_audit_origin())
-                .with_changes(changes)
-                .with_data(json!({
-                    "name": updated.name,
-                    "role": updated.role,
-                    "groups": updated.groups,
-                    "source": updated.source,
-                    "caller": updated.caller,
-                    "token_prefix": updated.token_prefix,
-                    "expires_at": null_if_empty(&updated.expires_at)
-                })),
-        )?;
-        Ok(updated)
+            let name = match name {
+                Some(name) => {
+                    let name = name.trim();
+                    let len = name.chars().count();
+                    if len == 0 || len > TOKEN_FIELD_MAX {
+                        return Err(McpError::new(
+                            "MCP_VALIDATION_ERROR",
+                            json!({"field": "name", "min": 1, "max": TOKEN_FIELD_MAX, "len": len}),
+                        ));
+                    }
+                    Some(name.to_string())
+                }
+                None => None,
+            };
+            let groups = match groups {
+                Some(groups) => {
+                    if groups.is_empty() {
+                        return Err(McpError::new(
+                            "MCP_VALIDATION_ERROR",
+                            json!({"field": "groups", "hint": "groups 不能为空"}),
+                        ));
+                    }
+                    Some(groups.to_vec())
+                }
+                None => None,
+            };
+            let expires_at = match expires_at {
+                None => None,
+                Some(None) => Some(String::new()),
+                Some(Some(raw)) => {
+                    let raw = raw.trim().to_string();
+                    if raw.is_empty() {
+                        Some(String::new())
+                    } else {
+                        let Some(at) = parse_rfc3339(&raw) else {
+                            return Err(McpError::new(
+                                "MCP_VALIDATION_ERROR",
+                                json!({"field": "expires_at", "hint": "必须是 RFC3339 时间", "value": raw}),
+                            ));
+                        };
+                        if at <= Utc::now() {
+                            return Err(McpError::new(
+                                "MCP_VALIDATION_ERROR",
+                                json!({"field": "expires_at", "hint": "过期时间必须晚于当前时间", "value": raw}),
+                            ));
+                        }
+                        Some(raw)
+                    }
+                }
+            };
+            let after_name = name.as_deref().unwrap_or(&before.name);
+            let after_groups = groups.as_ref().unwrap_or(&before.groups);
+            let after_expires = expires_at.as_deref().unwrap_or(&before.expires_at);
+            let before_value = json!({
+                "name": before.name,
+                "groups": before.groups,
+                "expires_at": null_if_empty(&before.expires_at)
+            });
+            let after_value = json!({
+                "name": after_name,
+                "groups": after_groups,
+                "expires_at": null_if_empty(after_expires)
+            });
+            let changes = crate::registry::field_changes(
+                &before_value,
+                &after_value,
+                &["name", "groups", "expires_at"],
+            );
+            // 只写明确提交的列：并发 PATCH 各改各的字段时，后写者不会把前者的授权改回旧值。
+            let mut assignments: Vec<&str> = Vec::new();
+            let mut values: Vec<rusqlite::types::Value> = Vec::new();
+            if let Some(name) = &name {
+                assignments.push("name=?");
+                values.push(name.clone().into());
+            }
+            if let Some(groups) = &groups {
+                assignments.push("groups_json=?");
+                values.push(encode_list(groups)?.into());
+            }
+            if let Some(expires_at) = &expires_at {
+                assignments.push("expires_at=?");
+                values.push(expires_at.clone().into());
+            }
+            if !assignments.is_empty() {
+                values.push(id.to_string().into());
+                let sql = format!(
+                    "UPDATE access_tokens SET {} WHERE id=? AND revoked_at=''",
+                    assignments.join(", ")
+                );
+                let changed = tx
+                    .execute(&sql, rusqlite::params_from_iter(values))
+                    .map_err(|e| McpError::store(e.to_string()))?;
+                if changed == 0 {
+                    return Err(McpError::new(
+                        "MCP_STATE_TRANSITION_INVALID",
+                        json!({"token_id": id, "hint": "令牌状态已变化，请刷新后重试"}),
+                    ));
+                }
+            }
+            let updated = Self::access_token_on(tx, id)?
+                .ok_or_else(|| McpError::store("update_access_token 后记录缺失".to_string()))?;
+            let change = if changes.is_empty() {
+                None
+            } else {
+                Some(
+                    AdminChange::new("token", id, "token_update")
+                        .with_origin(actor.into_audit_origin())
+                        .with_changes(changes)
+                        .with_data(json!({
+                            "name": updated.name,
+                            "role": updated.role,
+                            "groups": updated.groups,
+                            "source": updated.source,
+                            "caller": updated.caller,
+                            "token_prefix": updated.token_prefix,
+                            "expires_at": null_if_empty(&updated.expires_at)
+                        })),
+                )
+            };
+            Ok((updated, change))
+        })
     }
 
     pub fn get_access_token(&self, id: &str) -> Result<Option<AccessTokenRecord>, McpError> {
         let conn = self.db().lock().map_err(|_| McpError::lock())?;
+        Self::access_token_on(&conn, id)
+    }
+
+    /// 在调用方已持有的连接/事务上读令牌记录（供 `audited_write` 闭包内复用）。
+    fn access_token_on(
+        conn: &rusqlite::Connection,
+        id: &str,
+    ) -> Result<Option<AccessTokenRecord>, McpError> {
         let mut stmt = conn
             .prepare(&format!("SELECT {COLUMNS} FROM access_tokens WHERE id=?"))
             .map_err(|e| McpError::store(e.to_string()))?;
@@ -705,19 +722,17 @@ impl CapabilityStore {
         actor: &crate::entry::Actor,
     ) -> Result<AccessTokenRecord, McpError> {
         self.audit_required("审计未启用，令牌撤销拒绝")?;
-        let record = self
-            .get_access_token(id)?
-            .ok_or_else(|| McpError::new("MCP_TOKEN_NOT_FOUND", json!({"token_id": id})))?;
-        if !record.revoked_at.is_empty() {
-            return Err(McpError::new(
-                "MCP_TOKEN_ALREADY_REVOKED",
-                json!({"token_id": id, "revoked_at": record.revoked_at}),
-            ));
-        }
-        let now = now_iso();
-        {
-            let conn = self.db().lock().map_err(|_| McpError::lock())?;
-            let changed = conn
+        self.audited_write(|tx| {
+            let record = Self::access_token_on(tx, id)?
+                .ok_or_else(|| McpError::new("MCP_TOKEN_NOT_FOUND", json!({"token_id": id})))?;
+            if !record.revoked_at.is_empty() {
+                return Err(McpError::new(
+                    "MCP_TOKEN_ALREADY_REVOKED",
+                    json!({"token_id": id, "revoked_at": record.revoked_at}),
+                ));
+            }
+            let now = now_iso();
+            let changed = tx
                 .execute(
                     "UPDATE access_tokens SET enabled=0, revoked_at=? WHERE id=? AND revoked_at=''",
                     rusqlite::params![now, id],
@@ -730,12 +745,9 @@ impl CapabilityStore {
                     json!({"token_id": id}),
                 ));
             }
-        }
-        let updated = self
-            .get_access_token(id)?
-            .ok_or_else(|| McpError::store("revoke_access_token 后记录缺失".to_string()))?;
-        self.write_admin_audit(
-            AdminChange::new("token", id, "token_revoke")
+            let updated = Self::access_token_on(tx, id)?
+                .ok_or_else(|| McpError::store("revoke_access_token 后记录缺失".to_string()))?;
+            let change = AdminChange::new("token", id, "token_revoke")
                 .with_origin(actor.into_audit_origin())
                 .with_data(json!({
                     "name": updated.name,
@@ -745,9 +757,9 @@ impl CapabilityStore {
                     "caller": updated.caller,
                     "token_prefix": updated.token_prefix,
                     "revoked_at": updated.revoked_at
-                })),
-        )?;
-        Ok(updated)
+                }));
+            Ok((updated, Some(change)))
+        })
     }
 
     /// 硬删除：只有 `revoked` / `expired` 可删；`active` 必须先撤销（409）。
@@ -761,21 +773,17 @@ impl CapabilityStore {
         actor: &crate::entry::Actor,
     ) -> Result<AccessTokenRecord, McpError> {
         self.audit_required("审计未启用，令牌删除拒绝")?;
-        // 锁内只做 DELETE：状态判定用第一次读到的快照；并发下若已被他人删除，changed==0 按 404。
-        // 不在同一持有期内跨多次 self.db() 取锁，避免自死锁。
-        let record = self
-            .get_access_token(id)?
-            .ok_or_else(|| McpError::new("MCP_TOKEN_NOT_FOUND", json!({"token_id": id})))?;
-        let status = record.status();
-        if status != TOKEN_STATUS_REVOKED && status != TOKEN_STATUS_EXPIRED {
-            return Err(McpError::new(
-                "MCP_STATE_TRANSITION_INVALID",
-                json!({"token_id": id, "status": status, "hint": "先撤销令牌再删除"}),
-            ));
-        }
-        {
-            let conn = self.db().lock().map_err(|_| McpError::lock())?;
-            let changed = conn
+        self.audited_write(|tx| {
+            let record = Self::access_token_on(tx, id)?
+                .ok_or_else(|| McpError::new("MCP_TOKEN_NOT_FOUND", json!({"token_id": id})))?;
+            let status = record.status();
+            if status != TOKEN_STATUS_REVOKED && status != TOKEN_STATUS_EXPIRED {
+                return Err(McpError::new(
+                    "MCP_STATE_TRANSITION_INVALID",
+                    json!({"token_id": id, "status": status, "hint": "先撤销令牌再删除"}),
+                ));
+            }
+            let changed = tx
                 .execute("DELETE FROM access_tokens WHERE id=?", [id])
                 .map_err(|e| McpError::store(e.to_string()))?;
             if changed == 0 {
@@ -784,9 +792,7 @@ impl CapabilityStore {
                     json!({"token_id": id}),
                 ));
             }
-        }
-        self.write_admin_audit(
-            AdminChange::new("token", id, "token_delete")
+            let change = AdminChange::new("token", id, "token_delete")
                 .with_origin(actor.into_audit_origin())
                 .with_data(json!({
                     "name": record.name,
@@ -799,9 +805,9 @@ impl CapabilityStore {
                     "created_at": record.created_at,
                     "expires_at": null_if_empty(&record.expires_at),
                     "revoked_at": null_if_empty(&record.revoked_at)
-                })),
-        )?;
-        Ok(record)
+                }));
+            Ok((record, Some(change)))
+        })
     }
 
     /// 令牌总数（含已撤销）：启动引导据此判断"表是否为空"。
@@ -847,41 +853,50 @@ impl CapabilityStore {
         group_token_count_locked(&conn, name)
     }
 
-    /// 启动引导：`access_tokens` 为空时把 `JUMCP_AGENT_TOKENS` 的静态 token 一次性导入。
+    /// 启动引导：`JUMCP_AGENT_TOKENS` 的静态 token 只在首次启动一次性导入。
     ///
-    /// 导入的是同一明文的 sha256，因此原静态 token 仍可继续使用。组取角色默认组并补上
-    /// 内置 `basic`（常驻元工具所在组）：引导令牌看不到检索/模板执行这两个入口就等于不可用。
+    /// 用 `registry_meta` 标记"已做过导入"而不是看 `access_tokens` 是否为空：
+    /// 管理员删光令牌后重启，不能再把已撤销的静态凭据复活成 bootstrap 记录。
+    /// 已有令牌（比如手工建过）时同样落标记但不导入。导入的是同一明文的 sha256，
+    /// 因此原静态 token 仍可继续使用。组取角色默认组。
     pub fn import_bootstrap_tokens(
         &self,
         principals: &[AgentPrincipal],
         policy: &TenantPolicy,
     ) -> Result<usize, McpError> {
+        if principals.is_empty() {
+            return Ok(0);
+        }
+        const MARKER: &str = "bootstrap_tokens_imported";
+        let mut conn = self.db().lock().map_err(|_| McpError::lock())?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| McpError::store(e.to_string()))?;
+        let marked: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM registry_meta WHERE key=?",
+                [MARKER],
+                |r| r.get(0),
+            )
+            .map_err(|e| McpError::store(e.to_string()))?;
+        if marked > 0 {
+            return Ok(0);
+        }
+        let existing: i64 = tx
+            .query_row("SELECT COUNT(*) FROM access_tokens", [], |r| r.get(0))
+            .map_err(|e| McpError::store(e.to_string()))?;
         let mut imported = 0usize;
-        for principal in principals {
-            let hash = sha256_hex(&principal.token);
-            {
-                let conn = self.db().lock().map_err(|_| McpError::lock())?;
-                let exists: i64 = conn
-                    .query_row(
-                        "SELECT COUNT(*) FROM access_tokens WHERE token_hash=?",
-                        [&hash],
-                        |r| r.get(0),
-                    )
-                    .map_err(|e| McpError::store(e.to_string()))?;
-                if exists > 0 {
-                    continue;
-                }
-            }
-            let groups = policy
-                .role(&principal.role)
-                .map(|def| def.default_groups.clone())
-                .unwrap_or_default();
-            let mut stored = false;
-            {
-                let conn = self.db().lock().map_err(|_| McpError::lock())?;
+        if existing == 0 {
+            for principal in principals {
+                let hash = sha256_hex(&principal.token);
+                let groups = policy
+                    .role(&principal.role)
+                    .map(|def| def.default_groups.clone())
+                    .unwrap_or_default();
+                let mut stored = false;
                 for _ in 0..5 {
                     let id = new_token_id();
-                    let result = conn.execute(
+                    let result = tx.execute(
                         &format!(
                             "INSERT INTO access_tokens ({COLUMNS}) VALUES (?1,?2,?3,?4,'default',?5,?6,'bootstrap',?7,1,?8,'env','','','')"
                         ),
@@ -904,19 +919,24 @@ impl CapabilityStore {
                         Err(rusqlite::Error::SqliteFailure(e, _))
                             if e.code == rusqlite::ErrorCode::ConstraintViolation =>
                         {
-                            // 只可能是 id 碰撞（hash 已在上面排除）→ 换 id 重试。
                             continue;
                         }
                         Err(e) => return Err(McpError::store(e.to_string())),
                     }
                 }
-            }
-            if stored {
-                imported += 1;
-            } else {
-                return Err(McpError::store("引导令牌 ID 生成冲突".to_string()));
+                if stored {
+                    imported += 1;
+                } else {
+                    return Err(McpError::store("引导令牌 ID 生成冲突".to_string()));
+                }
             }
         }
+        tx.execute(
+            "INSERT INTO registry_meta (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            rusqlite::params![MARKER, now_iso()],
+        )
+        .map_err(|e| McpError::store(e.to_string()))?;
+        tx.commit().map_err(|e| McpError::store(e.to_string()))?;
         Ok(imported)
     }
 }

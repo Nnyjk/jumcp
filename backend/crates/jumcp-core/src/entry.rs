@@ -215,10 +215,14 @@ pub fn resolve_scope(
         .filter_map(|x| *x)
         .min()
         .unwrap_or(role_def.default_budget);
-    if budget < 800 {
+    if budget < crate::config::MIN_BUDGET {
         return Err(McpError::new(
             "MCP_BUDGET_EXCEEDED",
-            json!({"required": 800, "available": budget, "dropped_candidates": allowlist}),
+            json!({
+                "required": crate::config::MIN_BUDGET,
+                "available": budget,
+                "dropped_candidates": allowlist
+            }),
         ));
     }
     Ok(EffectiveScope {

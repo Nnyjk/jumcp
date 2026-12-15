@@ -22,6 +22,7 @@ fn http_failure(upstream_id: &str, error: &reqwest::Error) -> UpstreamFailure {
         "MCP_UPSTREAM_UNREACHABLE",
         format!("上游不可达: {error}"),
     )
+    .broken()
 }
 
 pub(super) struct HttpTransport {
@@ -107,7 +108,8 @@ impl HttpTransport {
                 &self.upstream_id,
                 "MCP_UPSTREAM_ERROR",
                 format!("{method} 返回 HTTP {}", resp.status()),
-            ));
+            )
+            .broken());
         }
         Ok(())
     }
@@ -141,7 +143,8 @@ impl HttpTransport {
                 &self.upstream_id,
                 "MCP_UPSTREAM_UNREACHABLE",
                 format!("{method} 返回 HTTP {status}"),
-            ));
+            )
+            .broken());
         }
         let sse = resp
             .headers()
@@ -155,6 +158,7 @@ impl HttpTransport {
                     "MCP_UPSTREAM_ERROR",
                     format!("{method}: {message}"),
                 )
+                .broken()
             })?
         } else {
             resp.json::<Value>()

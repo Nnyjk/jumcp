@@ -31,22 +31,19 @@ async fn main() -> anyhow::Result<()> {
         CapabilityStore::open(&settings.registry_path, audit.clone())
             .map_err(|e| anyhow::anyhow!("打开注册表失败: {e}"))?,
     );
-    // 引导导入：表为空且配置了 JUMCP_AGENT_TOKENS 时，把静态 token 一次性导入为
-    // active 记录（明文值的 sha256），之后 /mcp 只认数据库。已有记录则绝不重导。
-    if store
-        .access_token_total()
-        .map_err(|e| anyhow::anyhow!("{e}"))?
-        == 0
-        && !settings.agent_tokens.is_empty()
-    {
+    // 引导导入：配置了 JUMCP_AGENT_TOKENS 时尝试一次性导入（内部用 registry_meta
+    // 标记是否已做过，不再看 access_tokens 是否为空——删光令牌后重启不能复活旧凭据）。
+    if !settings.agent_tokens.is_empty() {
         let imported = store
             .import_bootstrap_tokens(settings.agent_tokens.principals(), &settings.policy)
             .map_err(|e| anyhow::anyhow!("导入引导令牌失败: {e}"))?;
-        tracing::info!(
-            imported,
-            "已导入 {} 个引导令牌（JUMCP_AGENT_TOKENS → access_tokens，source=bootstrap）",
-            imported
-        );
+        if imported > 0 {
+            tracing::info!(
+                imported,
+                "已导入 {} 个引导令牌（JUMCP_AGENT_TOKENS → access_tokens，source=bootstrap）",
+                imported
+            );
+        }
     }
     let registry = Arc::new(TemplateRegistry::with_dialect(
         store.clone(),

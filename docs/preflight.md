@@ -61,7 +61,7 @@ tools/call
 | `multiple_statements` | 去掉字符串字面量与结尾分号后仍含 `;` |
 | `write_statement` | 出现 `INSERT`/`UPDATE`/`DELETE`/`ALTER`/`DROP`/`CREATE`/`TRUNCATE`/`RENAME`/`GRANT`/`REVOKE`/`ATTACH`/`DETACH`/`OPTIMIZE`/`SYSTEM`/`KILL`/`SET`（词边界；`db.x` 限定名里的库名不算） |
 | `system_table` | 引用 `system.` 前缀的表 |
-| `bypass_function` | 调用 `dictGet` / `dictGetOrDefault` / `joinGet`（绕过表/库白名单的取值通道） |
+| `bypass_function` | 调用 `dictGet` / `dictGetOrDefault` / `joinGet`（绕过表/库白名单的取值通道）或外部访问/执行类函数（`url` / `file` / `s3` / `remote` / `jdbc` / `executable` 等，名单与 `jumcp-sqlguard` 共用一份） |
 | `schema_out_of_scope` | `FROM` / `JOIN` 引用区出现 `db.table` 且 `db` 不在白名单（白名单为空则跳过该规则） |
 | `limit_too_large` | 存在 `LIMIT n` 且 `n > 1000`（`LIMIT offset, n` 取第二个数字） |
 | `unbounded` | 既无 `LIMIT` 也无 `WHERE`，且不是纯聚合查询 |

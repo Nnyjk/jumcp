@@ -140,11 +140,17 @@ async fn system_tables_are_blocked() {
 
 #[tokio::test]
 async fn bypass_functions_are_blocked() {
-    assert_blocked(
+    // 字典/Join 取值函数（绕过白名单）与外部访问/执行类函数（与 jumcp-sqlguard 共用名单）都拦。
+    for sql in [
         "SELECT dictGet('d', 'v', id) FROM env_air.t LIMIT 10",
-        "bypass_function",
-    )
-    .await;
+        "SELECT joinGet('j', 'v', id) FROM env_air.t LIMIT 10",
+        "SELECT url('http://example.com') LIMIT 10",
+        "SELECT file('/etc/passwd') LIMIT 10",
+        "SELECT id FROM remote('host', 'db.t') LIMIT 10",
+        "SELECT executable('cmd', 'arg') LIMIT 10",
+    ] {
+        assert_blocked(sql, "bypass_function").await;
+    }
 }
 
 #[tokio::test]

@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react'
+import { useSearchParams } from 'react-router-dom'
 import { gsap } from 'gsap'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { fetchMcpCatalog, uninstallMcpCatalogEntry } from '../../api/admin'
@@ -20,6 +21,7 @@ import { JsonBlock } from '../../components/JsonBlock'
 import { MOTION_DURATION, MOTION_EASE, useGsapScope } from '../../motion/useGsap'
 import { formatDateTime } from '../../format'
 import { UPSTREAM_TRANSPORT_LABEL } from '../../labels'
+import { EntityLink } from '../../components/EntityLink'
 import type { Notice } from '../../notice'
 import { EditConfigForm } from './EditConfigForm'
 import { InstallForm } from './InstallForm'
@@ -58,8 +60,22 @@ const GROUP_LABEL: Record<string, string> = {
  */
 export function CatalogTab({ onNotice }: { onNotice: (notice: Notice) => void }) {
   const queryClient = useQueryClient()
-  const [filter, setFilter] = useState('')
-  const [tagFilter, setTagFilter] = useState('')
+  const [searchParams, setSearchParams] = useSearchParams()
+  // 目录筛选是路由状态，保留 `tab=catalog` 并只增删自己的参数。
+  const filter = searchParams.get('q') ?? ''
+  const tagFilter = searchParams.get('tag') ?? ''
+  const setFilter = (next: string) => {
+    const params = new URLSearchParams(searchParams)
+    if (next === '') params.delete('q')
+    else params.set('q', next)
+    setSearchParams(params, { replace: true })
+  }
+  const setTagFilter = (next: string) => {
+    const params = new URLSearchParams(searchParams)
+    if (next === '') params.delete('tag')
+    else params.set('tag', next)
+    setSearchParams(params, { replace: true })
+  }
   const [installTarget, setInstallTarget] = useState<McpCatalogEntry | null>(null)
   const [detailTarget, setDetailTarget] = useState<McpCatalogEntry | null>(null)
   const [editTarget, setEditTarget] = useState<InstallationTarget | null>(null)
@@ -172,8 +188,10 @@ export function CatalogTab({ onNotice }: { onNotice: (notice: Notice) => void })
       width: '180px',
       cell: (row) => (
         <span className="cell-stack">
-          <span>{row.name}</span>
-          <span className="cell-sub mono">{row.upstream_id}</span>
+          <EntityLink kind="upstream" id={row.upstream_id}>{row.name}</EntityLink>
+          <EntityLink kind="upstream" id={row.upstream_id} className="cell-sub mono">
+            {row.upstream_id}
+          </EntityLink>
         </span>
       ),
       title: (row) => `${row.name} · ${row.upstream_id}`,

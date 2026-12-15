@@ -1,6 +1,12 @@
 import { groupLabel } from '../../api/queries'
 import type { CapabilityRisk, GroupItem, ToolHealth, ToolSource, ToolStatsRow } from '../../api/types'
-import { RISK_LABEL, TOOL_CATEGORY_LABEL, UPSTREAM_CATEGORY_LABEL, toolGroupLabel } from '../../labels'
+import {
+  RISK_LABEL,
+  STATUS_LABEL,
+  TOOL_CATEGORY_LABEL,
+  UPSTREAM_CATEGORY_LABEL,
+  toolGroupLabel,
+} from '../../labels'
 
 export const HEALTH_OPTIONS: Array<{ value: '' | ToolHealth; label: string }> = [
   { value: '', label: '全部' },
@@ -34,12 +40,22 @@ export const CATEGORY_OPTIONS: Array<{ value: string; label: string }> = [
   { value: 'custom', label: UPSTREAM_CATEGORY_LABEL.custom },
 ]
 
+/** 生命周期筛选项：原「例外与可见性」页的状态过滤并入台账后共用这一份。 */
+export const STATUS_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: '', label: '全部生命周期' },
+  { value: 'draft', label: STATUS_LABEL.draft },
+  { value: 'review', label: STATUS_LABEL.review },
+  { value: 'published', label: STATUS_LABEL.published },
+  { value: 'deprecated', label: STATUS_LABEL.deprecated },
+]
+
 export interface ToolFilters {
   source: ToolSource
   health: '' | ToolHealth
   risk: '' | CapabilityRisk
   category: string
   group: string
+  status: string
   q: string
 }
 
@@ -56,6 +72,7 @@ export function filterTools(
     .filter((row) => filters.risk === '' || row.risk === filters.risk)
     .filter((row) => filters.category === '' || row.category === filters.category)
     .filter((row) => filters.group === '' || row.group === filters.group)
+    .filter((row) => filters.status === '' || row.lifecycle_status === filters.status)
     .filter(
       (row) =>
         needle === '' ||

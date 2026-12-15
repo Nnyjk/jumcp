@@ -220,6 +220,7 @@ async fn upstream_errors_become_is_error_and_prefix_fallback_works() {
     );
     let token = issue_token(&h, "agent-errors", "analyst", &["db.read.analytics"]).await;
     let _ = tool_names(&h.app, &token).await;
+    let initializes = fake.initialize_count();
 
     // 上游 JSON-RPC error → isError 结果 + MCP_UPSTREAM_ERROR（不冒泡成本服务协议错误）。
     let resp = call_tool(&h.app, &token, "analytics__explode", json!({})).await;
@@ -229,6 +230,15 @@ async fn upstream_errors_become_is_error_and_prefix_fallback_works() {
         json!("MCP_UPSTREAM_ERROR")
     );
     assert!(resp.get("error").is_none(), "不得变成 JSON-RPC 协议错误");
+
+    // 业务错误不代表连接坏了：后续调用继续复用同一条已初始化连接。
+    let resp = call_tool(&h.app, &token, "analytics__echo", json!({"msg":"ok"})).await;
+    assert_eq!(resp["result"]["isError"], json!(false), "{resp}");
+    assert_eq!(
+        fake.initialize_count(),
+        initializes,
+        "JSON-RPC 业务错误不得触发重新 initialize"
+    );
 
     // 旧客户端缓存了不在本次列表里的名字：按 `server_id__` 前缀回退，仍转发给上游。
     let resp = call_tool(&h.app, &token, "analytics__ghost", json!({})).await;

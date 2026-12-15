@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { Link } from 'react-router-dom'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import {
   fetchCapabilityVersions,
@@ -21,7 +22,7 @@ import { SubmitConfirmDialog } from '../../components/SubmitConfirmDialog'
 import { ToggleSwitch } from '../../components/ToggleSwitch'
 import { noticeMessage, type Notice } from '../../notice'
 import { ConfirmDialog } from '../../components/ConfirmDialog'
-import { useAdminView } from '../../viewStack'
+import { paths } from '../../navigation'
 import { hasMissingApprovalMeta, latestVersion } from './dossierFormat'
 import { gsap } from 'gsap'
 import { MOTION_DURATION, MOTION_EASE, useGsapScope } from '../../motion/useGsap'
@@ -42,7 +43,6 @@ export function ApprovalPanel({
   onChanged: () => void
 }) {
   const roleIndex = useRoleIndex()
-  const { openAudit } = useAdminView()
   const [approvalId, setApprovalId] = useState('')
   // 版本行可能整行缺少审批元数据；据此决定审批单说明，不假装能查到。
   const versionsQuery = useQuery({
@@ -429,24 +429,16 @@ export function ApprovalPanel({
             ) : missingApprovalMeta ? (
               <>
                 该版本缺少审批元数据（批准人/批准时间/审批单号均为空）。
-                <button
-                  type="button"
-                  className="inline-link"
-                  onClick={() => openAudit({ objectId: detail.id })}
-                >
+                <Link className="inline-link" to={paths.audit({ object_id: detail.id })}>
                   在审计中查看
-                </button>
+                </Link>
               </>
             ) : (
               <>
                 历史审批见「版本」分栏；
-                <button
-                  type="button"
-                  className="inline-link"
-                  onClick={() => openAudit({ objectId: detail.id })}
-                >
+                <Link className="inline-link" to={paths.audit({ object_id: detail.id })}>
                   在审计中查看
-                </button>
+                </Link>
               </>
             )}
           </DetailField>

@@ -138,11 +138,10 @@ pub(super) fn scan_in_window(
     Ok((rows.iter().filter_map(observation).collect(), truncated))
 }
 
-/// 单个 id 的明细扫描：按事件类型翻页，只保留该 id 的事件。
+/// 单个 id 的明细扫描：按事件类型 + `object_id` 在 SQL 层过滤。
 ///
 /// 为什么带时间窗：审计表只追加，不带边界的明细查询会随运行时间线性变慢。
-/// 为什么不用一次全表 `query`：明细页不该把整张审计表读进内存；翻页时逐页过滤，
-/// 内存只与"这个 id 在窗口内的调用次数"成正比，`total` 仍是精确值。
+/// 过滤下推到 `payload.object_id` 后不需要全表翻页、也不逐页算 `COUNT(*)`；
 /// 返回 `Envelope` 而非投影：明细要原样回放入参/脚本，投影会丢掉 payload 其余内容。
 pub(super) fn scan_by_id(
     log: &AuditLog,
@@ -150,23 +149,18 @@ pub(super) fn scan_by_id(
     id: &str,
     ts_after: &str,
 ) -> Result<Vec<Envelope>, McpError> {
-    const PAGE: i64 = 5_000;
     // 与 `scan_in_window` 同一口径：平台面事件不计入工具调用明细/排名。
-    let filter = json!({"event_type": event_type, "ts_after": ts_after, "surface_not": "admin"});
-    let mut out: Vec<Envelope> = Vec::new();
-    let mut offset = 0i64;
-    loop {
-        let (rows, _total) = log.query_page(Some(&filter), PAGE, offset, Order::Asc)?;
-        let got = rows.len() as i64;
-        out.extend(
-            rows.into_iter()
-                .filter(|env| observation_id(env) == Some(id)),
-        );
-        if got < PAGE {
-            return Ok(out);
-        }
-        offset += got;
-    }
+    let filter = json!({
+        "event_type": event_type,
+        "object_id": id,
+        "ts_after": ts_after,
+        "surface_not": "admin"
+    });
+    let rows = log.query(Some(&filter))?;
+    Ok(rows
+        .into_iter()
+        .filter(|env| observation_id(env) == Some(id))
+        .collect())
 }
 
 /// 统计台账里一行的元信息（注册表行、builtin 与"只在审计里出现过"的 id 共用）。

@@ -170,6 +170,10 @@ CREATE TABLE IF NOT EXISTS admin_sessions (
     expires_at INTEGER, last_seen_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_admin_sessions_expires ON admin_sessions(expires_at);
+-- 一次性启动动作的标记位（如引导令牌导入），避免用业务表空满推断。
+CREATE TABLE IF NOT EXISTS registry_meta (
+    key TEXT PRIMARY KEY, value TEXT NOT NULL
+);
 "#).map_err(|e| McpError::store(e.to_string()))?;
         rebuild_admin_sessions_if_stale(&conn)?;
         // 已有库补列：CREATE TABLE IF NOT EXISTS 不会为已存在的表加列。

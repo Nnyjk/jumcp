@@ -10,7 +10,7 @@ use rusqlite::{OptionalExtension, Result as SqlResult, Row, params};
 
 use super::{CapabilityStore, now_iso};
 use crate::errors::McpError;
-use crate::password::{hash_password, verify_password};
+use crate::password::{hash_password, verify_dummy, verify_password};
 use crate::secret::random_hex;
 
 pub const ADMIN_USERNAME_MIN: usize = 3;
@@ -69,7 +69,11 @@ impl AdminUser {
 
     /// 校验口令；禁用账号一律不通过（不区分"密码错"与"已禁用"给调用方）。
     pub fn authenticate(&self, password: &str) -> bool {
-        self.is_active() && verify_password(&self.password_hash, password)
+        if !self.is_active() {
+            verify_dummy(password);
+            return false;
+        }
+        verify_password(&self.password_hash, password)
     }
 }
 

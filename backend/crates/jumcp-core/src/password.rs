@@ -38,6 +38,16 @@ pub fn verify_password(hash: &str, password: &str) -> bool {
         .is_ok()
 }
 
+/// 对未知/禁用账号执行一次同参数 Argon2 校验，抹平登录耗时差异。
+///
+/// 不关心校验结果，只为让"账号不存在"与"口令错误"付出相同的计算成本。
+pub fn verify_dummy(password: &str) {
+    static DUMMY_HASH: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        hash_password("jumcp-dummy-password-for-timing").unwrap_or_default()
+    });
+    let _ = verify_password(&DUMMY_HASH, password);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

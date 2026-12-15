@@ -22,9 +22,15 @@ pub struct FakeUpstream {
     pub auth: Arc<Mutex<Option<String>>>,
     /// `query` 工具的结构化结果；`None` = 与内置 clickhouse 包同形的默认结果。
     pub query_result: Arc<Mutex<Option<Value>>>,
+    /// 收到的 `initialize` 次数：验证业务错误不会导致重连。
+    pub initialize_count: Arc<Mutex<usize>>,
 }
 
 impl FakeUpstream {
+    pub fn initialize_count(&self) -> usize {
+        *self.initialize_count.lock().expect("lock")
+    }
+
     /// 替换 `query` 工具的 structuredContent（用于构造超预算/异常形状的结果）。
     pub fn set_query_result(&self, payload: Value) {
         *self.query_result.lock().expect("lock") = Some(payload);
@@ -62,6 +68,9 @@ impl FakeUpstream {
 fn fake_envelope(fake: &FakeUpstream, request: &Value) -> Value {
     let method = request["method"].as_str().unwrap_or("");
     let id = request["id"].clone();
+    if method == "initialize" {
+        *fake.initialize_count.lock().expect("lock") += 1;
+    }
     match method {
         "initialize" => json!({
             "jsonrpc":"2.0","id":id,
