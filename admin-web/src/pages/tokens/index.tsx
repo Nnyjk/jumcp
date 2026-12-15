@@ -148,6 +148,8 @@ export default function TokensPage() {
       setReissueTarget(null)
       setReissueError(undefined)
       setKnownSecrets((current) => ({ ...current, [result.item.id]: result.token }))
+      // 剪贴板在非安全上下文可能被拒；明文只返回一次，必须落到一次性明文弹层供手动复制。
+      setCreated(result)
       void copyMcpConfig(result.item, result.token)
       refreshTokens()
     },
