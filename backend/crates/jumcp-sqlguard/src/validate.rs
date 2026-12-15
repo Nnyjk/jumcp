@@ -41,7 +41,7 @@ const BLACKLIST_FUNCTION_PREFIXES: &[&str] = &["dblink", "pg_sleep", "pg_advisor
 /// 这些函数能读写服务器本地文件、访问任意 URL/其他数据库或执行进程，`readonly=1`
 /// 不会拦截它们；必须在 L4 按函数名拦截。`numbers` / `system.*` / `values` / `null`
 /// 等正常只读表函数不在名单内。
-const CLICKHOUSE_DANGEROUS_FUNCTIONS: &[&str] = &[
+pub const CLICKHOUSE_DANGEROUS_FUNCTIONS: &[&str] = &[
     "url",
     "file",
     "s3",
