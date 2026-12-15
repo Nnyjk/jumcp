@@ -198,8 +198,41 @@ fn constant_time_eq_matches_semantics() {
 
 #[test]
 fn loads_repo_policy_file() {
-    let s = Settings::from_env().unwrap();
-    assert!(s.validate().is_ok());
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../config/policy.toml");
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("读取仓库策略文件失败 {}: {e}", path.display()));
+    let p: TenantPolicy = toml::from_str(&text).unwrap();
+    p.validate().unwrap();
+}
+
+#[test]
+fn rejects_budget_below_runtime_floor() {
+    let cap = TenantPolicy {
+        tenant_budget_cap: MIN_BUDGET - 1,
+        ..Default::default()
+    };
+    let err = cap
+        .validate()
+        .expect_err("tenant_budget_cap 低于下限必须拒绝");
+    assert!(err.contains("tenant_budget_cap"), "{err}");
+
+    let mut roles = std::collections::HashMap::new();
+    roles.insert(
+        "analyst".into(),
+        RoleDef {
+            name: "analyst".into(),
+            default_groups: vec![],
+            default_budget: MIN_BUDGET - 1,
+        },
+    );
+    let p = TenantPolicy {
+        roles,
+        ..Default::default()
+    };
+    let err = p
+        .validate()
+        .expect_err("角色 default_budget 低于下限必须拒绝");
+    assert!(err.contains("analyst"), "{err}");
 }
 
 /// 新形状：组 code + 中文展示名；角色的 name 是展示名而不是 code。
