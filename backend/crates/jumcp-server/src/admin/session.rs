@@ -238,10 +238,15 @@ pub(super) async fn login(
         Ok(user) => user,
         Err(e) => return ApiError(e).into_response(),
     };
-    // `authenticate` 内含 state 判定：禁用账号即使用对口令也登不进来。
-    let Some(user) = user.filter(|user| user.authenticate(&parsed.password)) else {
+    // 账号不存在/禁用也跑一次同参数 Argon2，避免用登录耗时区分账号状态。
+    let Some(user) = user else {
+        jumcp_core::password::verify_dummy(&parsed.password);
         return failed(&limiter, &username);
     };
+    // `authenticate` 内含 state 判定：禁用账号即使用对口令也登不进来。
+    if !user.authenticate(&parsed.password) {
+        return failed(&limiter, &username);
+    }
     limiter.clear(&username);
     let session_id =
         match random_hex(ADMIN_SESSION_ID_BYTES).map_err(|e| McpError::store(e.to_string())) {
