@@ -19,4 +19,4 @@ mod validate;
 pub use dialect::{Dialect, UnknownDialect};
 pub use error::{CODE_MULTI_STATEMENT, CODE_SCHEMA_OUT_OF_SCOPE, CODE_SQL_REJECTED, GuardError};
 pub use shape::{ShapedResult, shape_rows};
-pub use validate::{Kind, Validated, validate};
+pub use validate::{CLICKHOUSE_DANGEROUS_FUNCTIONS, Kind, Validated, validate};

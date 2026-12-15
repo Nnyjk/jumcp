@@ -24,30 +24,16 @@ pub fn http_router(server: Arc<McpServer>) -> Router {
         .with_state(server)
 }
 
-/// 未认证主体：只用于把"未授权的探测"写进审计链，不代表任何真实 agent。
-/// 故意留空 id/role——不能借审计链给匿名调用者伪造一个人格。
-fn anonymous_actor() -> Actor {
-    Actor {
-        tenant: "default".into(),
-        role: String::new(),
-        actor_type: "agent".into(),
-        actor_id: String::new(),
-        ..Default::default()
-    }
-}
-
-fn unauthorized(server: &McpServer, detail: Value) -> Value {
-    let actor = anonymous_actor();
+/// 未认证请求的拒绝体：只回错误，**不写审计**。
+///
+/// `/mcp` 免鉴权（凭 token 认身份）。未认证的 401/400 若每条都写 `policy_decision`，
+/// 任何人刷无效 token 就能线性放大审计库写入并占住审计连接；拒绝本身已在响应里可见。
+fn unauthorized(detail: Value) -> Value {
     let e = McpError::new("MCP_UNAUTHORIZED", detail);
-    let err = server
-        .service()
-        .policy_decision(&actor, &e, json!({"transport": "http", "surface": "mcp"}))
-        .err()
-        .unwrap_or(e);
     json!({
         "jsonrpc":"2.0","id":null,
-        "error":{"code":-32602,"message":err.message,
-                 "data":{"mcp_code": err.code, "detail": err.data}}
+        "error":{"code":-32602,"message":e.message,
+                 "data":{"mcp_code": e.code, "detail": e.data}}
     })
 }
 
@@ -87,7 +73,6 @@ async fn post_mcp(
             Some(token) => token,
             None => {
                 return Json(unauthorized(
-                    &server,
                     json!({"hint": "需要 Authorization: Bearer <平台生成的 access token>，或在 URL 上带 ?access_token=<token>"}),
                 ));
             }
@@ -97,7 +82,6 @@ async fn post_mcp(
         Ok(Some(record)) => record,
         Ok(None) => {
             return Json(unauthorized(
-                &server,
                 json!({"hint": "Bearer token 未注册、已撤销或已过期"}),
             ));
         }

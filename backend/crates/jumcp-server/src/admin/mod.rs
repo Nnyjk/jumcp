@@ -67,7 +67,7 @@ pub(crate) use self::stats::{
 };
 use self::stats::{tool_calls, tool_candidates, tool_stats};
 pub(crate) use self::surface::queue_item;
-use self::surface::{audit_events, health, me, review_queue};
+use self::surface::{audit_events, audit_verify, health, me, review_queue};
 use self::tokens::{
     create_token, delete_token, list_tokens, reissue_token, revoke_token, token_options,
     update_token,
@@ -128,6 +128,7 @@ pub fn router(state: AdminState) -> Router {
         .route("/admins", get(list_admins).post(create_admin))
         .route("/admins/{id}", patch(update_admin).delete(delete_admin))
         .route("/audit-events", get(audit_events))
+        .route("/audit/verify", get(audit_verify))
         .route("/capabilities", get(capabilities).post(create_capability))
         .route("/capabilities/{id}", get(capability_detail))
         .route("/capabilities/{id}/versions", get(capability_versions))
@@ -319,6 +320,8 @@ fn reject(state: &AdminState, actor: &Actor, e: McpError, detail: Value) -> ApiE
 ///
 /// - 无 cookie、会话过期、会话所属账号被禁用/删除都是 401，不提供任何回落凭据：
 ///   管理面没有共享令牌，唯一的身份通道就是账号密码登录换来的会话；
+/// - 未认证的 401 不写审计：`/admin/*` 可被任何人探测，逐条落 `policy_decision` 等于给匿名
+///   请求一个线性放大审计库写入的通道。只有已认证请求的拒绝（如下面的跨站 403）才留痕；
 /// - 非 GET 请求必须同源（403 `MCP_FORBIDDEN`，不是 401）：cookie 会被浏览器自动带上，
 ///   不校验来源就等于允许任何站点借用户的会话改数据；
 /// - 成功后注入 `AuthenticatedAdmin{ id: username, user_id }`：审计里的 actor 是账号 username，
@@ -328,24 +331,23 @@ async fn require_admin_identity(
     mut req: Request,
     next: Next,
 ) -> Response {
-    let actor = admin_actor("");
     let Some(presented) = session::cookie_value(req.headers(), session::SESSION_COOKIE) else {
         let e = McpError::new(
             "MCP_UNAUTHORIZED",
             json!({"hint": "管理面需要管理员会话：POST /admin/login 登录后再访问"}),
         );
-        return ApiError::from_mcp_via_policy(&state, &actor, e).into_response();
+        return ApiError(e).into_response();
     };
     let session = match state.store.admin_session(&presented) {
         Ok(session) => session,
-        Err(e) => return ApiError::from_mcp_via_policy(&state, &actor, e).into_response(),
+        Err(e) => return ApiError(e).into_response(),
     };
     let Some(session) = session else {
         let e = McpError::new(
             "MCP_UNAUTHORIZED",
             json!({"hint": "管理台会话无效或已过期：请重新登录"}),
         );
-        return ApiError::from_mcp_via_policy(&state, &actor, e).into_response();
+        return ApiError(e).into_response();
     };
     // 会话吊销是改密/禁用的正常路径；这里再查一次账号状态，是为了让"漏吊销"退化成 401 而不是越权。
     let user = match state.store.admin_user(&session.admin_user_id) {
@@ -355,11 +357,12 @@ async fn require_admin_identity(
                 "MCP_UNAUTHORIZED",
                 json!({"hint": "会话所属账号已被禁用或删除：请重新登录"}),
             );
-            return ApiError::from_mcp_via_policy(&state, &actor, e).into_response();
+            return ApiError(e).into_response();
         }
-        Err(e) => return ApiError::from_mcp_via_policy(&state, &actor, e).into_response(),
+        Err(e) => return ApiError(e).into_response(),
     };
     if session::csrf_violation(req.method(), req.headers()) {
+        let actor = admin_actor("");
         let e = McpError::new(
             "MCP_FORBIDDEN",
             json!({
@@ -439,6 +442,7 @@ pub fn routes() -> Vec<(&'static str, &'static str)> {
         ("PATCH", "/admin/admins/{id}"),
         ("DELETE", "/admin/admins/{id}"),
         ("GET", "/admin/audit-events"),
+        ("GET", "/admin/audit/verify"),
         ("GET", "/admin/capabilities"),
         ("POST", "/admin/capabilities"),
         ("GET", "/admin/capabilities/{id}"),

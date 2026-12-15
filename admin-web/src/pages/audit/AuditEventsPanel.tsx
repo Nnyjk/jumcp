@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react'
+import type { ReactNode } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { keepPreviousData, useQuery } from '@tanstack/react-query'
 import { fetchAuditEvents } from '../../api/admin'
@@ -6,6 +7,7 @@ import { groupLabel, roleLabel, useGroupIndex, useRoleIndex, useRolesQuery } fro
 import type { AuditEnvelope, AuditQuery, GroupItem } from '../../api/types'
 import { auditSummary, approvalText, isStructuredEvent } from '../../audit'
 import { AuditDetail } from '../../components/AuditDetail'
+import { AuditObjectLink } from '../../components/AuditObjectLink'
 import { Card } from '../../components/Card'
 import { DataTable, type DataTableColumn } from '../../components/DataTable'
 import { Modal } from '../../components/Modal'
@@ -16,9 +18,8 @@ import { MOTION_DURATION, MOTION_EASE, useGsapScope } from '../../motion/useGsap
 import { ACTION_LABEL, EVENT_TYPE_LABEL, OBJECT_TYPE_LABEL } from '../../labels'
 import {
   EMPTY_FILTER,
-  initialFilter,
+  filterFromUrl,
   queryFromFilter,
-  type AuditInitialFilter,
   type FilterState,
 } from './auditFilter'
 import { AuditFilterForm } from './AuditFilterForm'
@@ -29,17 +30,24 @@ function actionCell(row: AuditEnvelope): string {
   return EVENT_TYPE_LABEL[row.event_type] ?? row.event_type
 }
 
-function objectCell(row: AuditEnvelope, groupIndex: Map<string, GroupItem>): string {
+function objectCell(row: AuditEnvelope, groupIndex: Map<string, GroupItem>): ReactNode {
   const payload = row.payload
   // 非结构化事件没有 object_*；摘要列已写明「仅原始载荷」，这里给破折号而不是重复同一句。
   if (!isStructuredEvent(row)) return '—'
   const type = payload.object_type === undefined ? '—' : OBJECT_TYPE_LABEL[payload.object_type]
-  const id = payload.object_id ?? '—'
+  if (payload.object_id === undefined) return `${type} —`
   const label =
-    payload.object_type === 'group' && payload.object_id !== undefined
+    payload.object_type === 'group'
       ? groupLabel(groupIndex, payload.object_id)
-      : id
-  return `${type} ${label}`
+      : payload.object_id
+  return (
+    <>
+      {type}{' '}
+      <AuditObjectLink type={payload.object_type} id={payload.object_id}>
+        {label}
+      </AuditObjectLink>
+    </>
+  )
 }
 
 /**
@@ -48,12 +56,10 @@ function objectCell(row: AuditEnvelope, groupIndex: Map<string, GroupItem>): str
  * 后端缺省返回全部来源面的事件（平台面与 MCP 面），可用「来源面」筛选收窄；
  * 请求参数只由 `queryFromFilter` 生成，URL 里只保留可深链的对象/令牌/事件 ID 与来源面。
  */
-export function AuditEventsPanel({ initial }: { initial?: AuditInitialFilter | undefined }) {
-  const [searchParams] = useSearchParams()
-  const [draft, setDraft] = useState<FilterState>(() => initialFilter(initial, searchParams))
-  const [filter, setFilter] = useState<AuditQuery>(() =>
-    queryFromFilter(initialFilter(initial, searchParams)),
-  )
+export function AuditEventsPanel() {
+  const [searchParams, setSearchParams] = useSearchParams()
+  const [draft, setDraft] = useState<FilterState>(() => filterFromUrl(searchParams))
+  const [filter, setFilter] = useState<AuditQuery>(() => queryFromFilter(filterFromUrl(searchParams)))
   const [offset, setOffset] = useState(0)
   const [selected, setSelected] = useState<AuditEnvelope | null>(null)
   const groupIndex = useGroupIndex()
@@ -127,11 +133,19 @@ export function AuditEventsPanel({ initial }: { initial?: AuditInitialFilter | u
         const tokenId = row.actor.token_id?.trim() ? row.actor.token_id : '—'
         // 令牌 ID 有 27 位：表格里只留前缀，完整值在 title 与详情弹层里。
         const tokenShort = tokenId.length > 12 ? `${tokenId.slice(0, 12)}…` : tokenId
+        const tokenNode =
+          tokenId === '—' ? (
+            tokenShort
+          ) : (
+            <AuditObjectLink type="token" id={tokenId}>
+              {tokenShort}
+            </AuditObjectLink>
+          )
         return (
           <span className="actor-cell">
             <span className="mono">{row.actor.id.trim() === '' ? '未认证调用方' : row.actor.id}</span>
             <span className="actor-meta">
-              来源 {source} · 令牌 {tokenShort} · 角色{' '}
+              来源 {source} · 令牌 {tokenNode} · 角色{' '}
               <span title={row.actor.role}>{roleLabel(roleIndex, row.actor.role)}</span> · 面{' '}
               {row.surface?.trim() ? row.surface : '—'}
             </span>
@@ -179,6 +193,27 @@ export function AuditEventsPanel({ initial }: { initial?: AuditInitialFilter | u
     setDraft(EMPTY_FILTER)
     setFilter(queryFromFilter(EMPTY_FILTER))
     setOffset(0)
+    syncFilterUrl(EMPTY_FILTER)
+  }
+
+  /**
+   * 深链字段同步：只把能独立还原一屏的 ID/面写回 URL，保留 `view` 等其它 query。
+   * 时间窗与自由文本（actor/tenant）不写入，避免把瞬时条件变成可分享的长期链接。
+   */
+  function syncFilterUrl(next: FilterState) {
+    const params = new URLSearchParams(searchParams)
+    const values: Record<string, string> = {
+      event_id: next.event_id.trim(),
+      object_id: next.object_id.trim(),
+      object_type: next.object_type,
+      token_id: next.token_id.trim(),
+      surface: next.surface,
+    }
+    for (const [key, value] of Object.entries(values)) {
+      if (value === '') params.delete(key)
+      else params.set(key, value)
+    }
+    setSearchParams(params, { replace: true })
   }
 
   return (
@@ -189,6 +224,7 @@ export function AuditEventsPanel({ initial }: { initial?: AuditInitialFilter | u
         onSubmit={() => {
           setOffset(0)
           setFilter(queryFromFilter(draft))
+          syncFilterUrl(draft)
         }}
         onReset={reset}
         roleChoices={roleChoices}

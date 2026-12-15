@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 
 use crate::fixtures::*;
 use crate::support::fake_upstream::spawn_fake_named;
+use jumcp_core::registry::GROUP_TOOL_RULE_MAX;
 
 async fn exposure(h: &Harness, group: &str) -> Value {
     let (status, body) = call(
@@ -251,6 +252,48 @@ async fn orphan_rules_are_listed_and_clearable() {
             .filter(|t| t["orphaned"] == json!(true))
             .count(),
         0
+    );
+}
+
+#[tokio::test]
+async fn exposure_grant_and_rules_commit_or_rollback_together() {
+    let h = harness();
+    let names: Vec<String> = (0..=GROUP_TOOL_RULE_MAX).map(|i| format!("t{i}")).collect();
+    let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let (url, _fake) = spawn_fake_named(&name_refs).await;
+    let (status, _) = create_upstream(&h, upstream_body("big", &url)).await;
+    assert_eq!(status, StatusCode::OK);
+    refresh(&h, "big").await;
+
+    let mut rules = serde_json::Map::new();
+    for name in &names {
+        rules.insert(name.clone(), json!("include"));
+    }
+    // 第一层授予 + 超上限的第二层规则：规则校验失败必须连同授予一起回滚。
+    let (status, body) = set_exposure(
+        &h,
+        "db.read.core",
+        json!({"big": true}),
+        json!({"big": Value::Object(rules)}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], json!("MCP_VALIDATION_ERROR"));
+    let view = exposure(&h, "db.read.core").await;
+    assert_eq!(
+        upstream_row(&view, "big")["granted"],
+        json!(false),
+        "规则失败不得留下已提交的第一层授予: {view}"
+    );
+    assert_eq!(
+        view["tools"]
+            .as_array()
+            .expect("tools")
+            .iter()
+            .filter(|t| t["state"] != json!("inherit"))
+            .count(),
+        0,
+        "规则失败不得留下部分规则: {view}"
     );
 }
 

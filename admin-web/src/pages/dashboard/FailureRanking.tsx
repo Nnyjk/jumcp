@@ -3,6 +3,7 @@ import type { ToolStatsRow } from '../../api/types'
 import { Card } from '../../components/Card'
 import { EmptyState, ErrorState, LoadingState } from '../../components/PageShell'
 import { formatPercent } from '../../format'
+import { EntityLink } from '../../components/EntityLink'
 import { MOTION_DURATION, MOTION_EASE } from '../../motion/useGsap'
 import { formatCount } from './dashboardData'
 import { useListMotion } from './useListMotion'
@@ -58,7 +59,9 @@ export function FailureRanking({
                   className="fail-row"
                   title={`${row.id}：failure=${row.failure} calls=${row.calls}`}
                 >
-                  <span className="rank-id">{row.id}</span>
+                  <EntityLink kind="capability" id={row.id} className="rank-id">
+                    {row.id}
+                  </EntityLink>
                   <span className="fail-num fail-num-danger">{formatCount(row.failure)}</span>
                   <span className="fail-num">{formatCount(row.calls)}</span>
                   <span className="fail-num">

@@ -573,48 +573,29 @@ pub(super) async fn update_package_config(
             ));
         }
     }
-    // 保留包字段之外的 env（用户自加的 `env:NAME` 引用不该被配置编辑顺手删掉）；
-    // secret 未显式改写时保留磁盘上的密文：重加密只会换来一段无意义的新密文。
-    let mut env = existing.env.clone();
+    // 只把用户明确提交的字段作为局部更新交给存储层：并发 PATCH 各自改不同字段时，
+    // 在事务内基于最新行合并，后写者不会用旧快照覆盖前者。未提交的 secret 保持原密文。
+    let mut updates: BTreeMap<String, Option<String>> = BTreeMap::new();
     for field in pkg.fields {
-        let explicit = body
-            .config
-            .get(field.key)
-            .map(|value| value.trim())
-            .filter(|value| !value.is_empty());
-        match merged.get(field.key) {
-            Some(value) if explicit.is_some() => {
-                let stored = if field.secret {
-                    key.encrypt(value)
-                        .map_err(|e| McpError::config(format!("{} 加密失败：{e}", field.label)))
-                        .map_err(|e| reject(&state, &actor, e, data.clone()))?
-                } else {
-                    value.clone()
-                };
-                env.insert(field.env.to_string(), stored);
-            }
-            Some(value) if !field.secret => {
-                if value.is_empty() {
-                    env.remove(field.env);
-                } else {
-                    env.insert(field.env.to_string(), value.clone());
-                }
-            }
-            _ => {}
+        let Some(value) = provided.get(field.key) else {
+            continue;
+        };
+        if field.secret {
+            let stored = key
+                .encrypt(value)
+                .map_err(|e| McpError::config(format!("{} 加密失败：{e}", field.label)))
+                .map_err(|e| reject(&state, &actor, e, data.clone()))?;
+            updates.insert(field.env.to_string(), Some(stored));
+        } else if value.is_empty() {
+            updates.insert(field.env.to_string(), None);
+        } else {
+            updates.insert(field.env.to_string(), Some(value.clone()));
         }
     }
-
-    let updated = McpUpstream {
-        env,
-        ..existing.clone()
-    };
-    updated
-        .validate()
-        .map_err(|e| reject(&state, &actor, e, data.clone()))?;
     let envs = secret_envs(pkg);
     let saved = router
         .store()
-        .update_upstream(&updated, &envs, &actor)
+        .update_upstream_env(&upstream_id, &updates, &envs, &actor)
         .map_err(|e| reject(&state, &actor, e, data.clone()))?;
     router.invalidate(&saved.id);
     Ok(Json(

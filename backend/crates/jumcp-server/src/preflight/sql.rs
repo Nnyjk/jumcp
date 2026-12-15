@@ -17,8 +17,17 @@ const WRITE_KEYWORDS: &[&str] = &[
     "REVOKE", "ATTACH", "DETACH", "OPTIMIZE", "SYSTEM", "KILL", "SET",
 ];
 
-/// 绕过表/库白名单的函数：直接按字典/Join 键取值，不经过表引用校验。
+/// 绕过表/库白名单的字典/Join 取值函数（ClickHouse 方言特有）。
 const BYPASS_FUNCTIONS: &[&str] = &["dictget", "dictgetordefault", "joinget"];
+
+/// 是否命中外部访问/执行类危险函数：本层的绕过名单 + `jumcp-sqlguard` 的 ClickHouse 名单共用一份。
+///
+/// 两套词法扫描面向的方言不同（本层未知方言、L4 已选定方言），但"哪些函数能读写外部资源"
+/// 是同一份事实，分头维护只会让一边漏名单。
+fn is_dangerous_function(lowered: &str) -> bool {
+    BYPASS_FUNCTIONS.contains(&lowered)
+        || jumcp_sqlguard::CLICKHOUSE_DANGEROUS_FUNCTIONS.contains(&lowered)
+}
 
 /// 聚合函数：无 WHERE、无 LIMIT 但只返回聚合值时不会是全表结果集。
 const AGGREGATE_FUNCTIONS: &[&str] = &["count", "sum", "avg", "min", "max", "uniq", "quantile"];
@@ -82,7 +91,7 @@ pub fn sql_argument(arguments: &Value) -> Option<&str> {
 /// | `multiple_statements` | 去掉字符串字面量与结尾分号后仍含 `;` |
 /// | `write_statement` | 出现写/DDL/管理关键字（跳过字符串字面量与 `db.x` 限定名里的库名） |
 /// | `system_table` | 引用 `system.` 前缀的表 |
-/// | `bypass_function` | 调用 `dictGet` / `dictGetOrDefault` / `joinGet` |
+/// | `bypass_function` | 调用字典/Join 取值函数或外部访问/执行类函数（`dictGet` / `joinGet` / `url` / `file` / `s3` / `remote` 等，名单与 `jumcp-sqlguard` 共用） |
 /// | `schema_out_of_scope` | `FROM` / `JOIN` 引用区的 `db.table` 里 `db` 不在白名单（白名单为空则跳过） |
 /// | `limit_too_large` | 存在 `LIMIT n` 且 `n > max_limit` |
 /// | `unbounded` | 既无 `LIMIT` 也无 `WHERE`，且不是纯聚合查询 |
@@ -362,16 +371,21 @@ fn reject_bypass_functions(tokens: &[Token<'_>]) -> Result<(), Rejection> {
             continue;
         };
         let lowered = word.to_ascii_lowercase();
-        if !BYPASS_FUNCTIONS.contains(&lowered.as_str()) {
+        if !is_dangerous_function(&lowered) {
             continue;
         }
         if tokens.get(index + 1) != Some(&Token::Punct('(')) {
             continue;
         }
+        let reason = if BYPASS_FUNCTIONS.contains(&lowered.as_str()) {
+            "它绕过表名/库白名单校验"
+        } else {
+            "它能访问外部资源或执行进程，绕过只读与表范围约束"
+        };
         return Err(reject(
             Family::Sql,
             "bypass_function",
-            format!("禁止调用 {word}：它绕过表名/库白名单校验。"),
+            format!("禁止调用 {word}：{reason}。"),
             "改用普通 SELECT ... FROM <表> 读取同样的数据。",
         ));
     }

@@ -5,7 +5,7 @@ use serde_json::json;
 use std::sync::Arc;
 
 #[tokio::test]
-async fn missing_token_is_401_and_audited() {
+async fn missing_session_is_401_and_not_audited() {
     let h = harness();
     let (status, body) = call(&h.app, Req::get("/admin/review-queue").without_token()).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
@@ -14,8 +14,10 @@ async fn missing_token_is_401_and_audited() {
         .audit
         .query(Some(&json!({"event_type": "policy_decision"})))
         .expect("query");
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0].payload["error_code"], json!("MCP_UNAUTHORIZED"));
+    assert!(
+        events.is_empty(),
+        "未认证的 401 不应写审计（否则匿名探测放大审计写入）: {events:?}"
+    );
 }
 
 #[tokio::test]
@@ -64,5 +66,39 @@ async fn health_reports_tampered_chain_but_stays_200() {
     assert_eq!(body["status"], json!("ok"));
     assert_eq!(body["audit_chain"], json!("tampered"));
     assert!(body["audit_chain_detail"].as_str().is_some());
+    let _ = std::fs::remove_file(&path);
+}
+
+/// `/health` 的链判定走 60 秒缓存（未认证探针不能触发全表重算）；即时校验走管理面端点。
+#[tokio::test]
+async fn health_chain_verdict_is_cached_and_admin_verify_recomputes() {
+    let path = std::env::temp_dir().join("jumcp-admin-chain-cache.sqlite3");
+    let _ = std::fs::remove_file(&path);
+    let log = Arc::new(AuditLog::open(path.to_str().expect("path")).expect("audit"));
+    log.append(audit_event("tool_call")).expect("append");
+    log.append(audit_event("tool_call")).expect("append");
+    let h = harness_with_audit(log);
+    let (_, body) = call(&h.app, Req::get("/health").without_token()).await;
+    assert_eq!(body["audit_chain"], json!("valid"));
+    // 首次 /health 之后篡改：缓存未过期，探针仍报 valid。
+    {
+        let conn = rusqlite::Connection::open(&path).expect("raw");
+        conn.execute("DROP TRIGGER trg_audit_no_update", [])
+            .expect("drop");
+        conn.execute(
+            "UPDATE audit_events SET payload='{\"forged\":1}' WHERE rowid=1",
+            [],
+        )
+        .expect("tamper");
+    }
+    let (_, body) = call(&h.app, Req::get("/health").without_token()).await;
+    assert_eq!(body["audit_chain"], json!("valid"), "60 秒内应复用缓存");
+    // 管理面即时校验不受缓存影响，并回填缓存供下一次探针使用。
+    let (status, body) = call(&h.app, Req::get("/admin/audit/verify")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["audit_chain"], json!("tampered"));
+    assert!(body["audit_chain_detail"].as_str().is_some());
+    let (_, body) = call(&h.app, Req::get("/health").without_token()).await;
+    assert_eq!(body["audit_chain"], json!("tampered"));
     let _ = std::fs::remove_file(&path);
 }

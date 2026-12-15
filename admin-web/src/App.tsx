@@ -3,28 +3,26 @@ import { Navigate, Route, Routes, useLocation } from 'react-router-dom'
 import { AuthProvider } from './auth/AuthContext'
 import { useAuth } from './auth/session'
 import { loginTarget, loginUrl } from './auth/redirect'
-import { BackButton } from './components/BackButton'
 import { LoadingState } from './components/PageShell'
 import { Sidebar, type NavEntry } from './components/Sidebar'
 import { TitleBar } from './components/TitleBar'
 import { usePressFeedback } from './motion/usePressFeedback'
 import DashboardPage from './pages/dashboard'
 import LoginPage, { SessionSplash, SessionUnavailable } from './pages/login'
-import { AdminViewContext, VIEW_TITLE, useAdminViewStack } from './viewStack'
 
 // 路由级分包：工作台是入口页面保持静态，其余页面按路由懒加载，避免首屏包越过 Rollup 的 500 kB 告警线。
 const AuditPage = lazy(() => import('./pages/audit'))
-const AuditView = lazy(() => import('./pages/audit').then((module) => ({ default: module.AuditView })))
 const AdminsPage = lazy(() => import('./pages/admins'))
-const ExceptionPage = lazy(() => import('./pages/ExceptionPage'))
 const GroupsPage = lazy(() => import('./pages/groups'))
+const GroupDetailPage = lazy(() => import('./pages/groups/detail'))
 const TokensPage = lazy(() => import('./pages/tokens'))
+const TokenDetailPage = lazy(() => import('./pages/tokens/detail'))
 const ToolsPage = lazy(() => import('./pages/tools'))
 const UpstreamsPage = lazy(() => import('./pages/upstreams'))
+const UpstreamDetailPage = lazy(() => import('./pages/upstreams/detail'))
 const CapabilityDossierPage = lazy(() => import('./pages/capability-dossier'))
-const CapabilityDossier = lazy(() =>
-  import('./pages/capability-dossier').then((module) => ({ default: module.CapabilityDossier })),
-)
+const LoopPage = lazy(() => import('./pages/loop'))
+const TokenVisibilityPage = lazy(() => import('./pages/tokens/visibility'))
 
 interface PageMeta extends NavEntry {
   title: string
@@ -40,17 +38,37 @@ const DASHBOARD: PageMeta = {
 
 const NAV_ITEMS: PageMeta[] = [
   DASHBOARD,
+  { to: '/loop', label: '治理闭环', icon: 'loop', title: '治理闭环' },
   { to: '/tools', label: '工具', icon: 'tools', title: '工具台账' },
   { to: '/upstreams', label: 'MCP 接入', icon: 'link', title: 'MCP 接入' },
   { to: '/groups', label: '组维护', icon: 'groups', title: '组维护' },
   { to: '/tokens', label: '访问令牌', icon: 'key', title: '访问令牌' },
   // 审核队列是审计页的一个页签，侧栏只保留审计一个入口：两个导航项指向同一路由只会互相干扰。
   { to: '/audit', label: '审计', icon: 'audit', title: '审计' },
-  { to: '/exceptions', label: '例外与可见性', icon: 'exception', title: '例外与可见性' },
   { to: '/admins', label: '账户管理', icon: 'account', title: '账户管理' },
 ]
 
+/** 实体详情页的标题；列表页沿用 NAV_ITEMS，避免侧栏与标题两处各写一份。 */
+const DETAIL_TITLES: Array<[prefix: string, title: string]> = [
+  ['/capabilities/', '能力档案'],
+  ['/groups/', '组详情'],
+  ['/tokens/', '令牌详情'],
+  ['/upstreams/', '上游详情'],
+]
+
 const COLLAPSED_KEY = 'jumcp-admin-nav-collapsed'
+
+function titleForPath(pathname: string): string {
+  // 可见性预览也挂在 /tokens/ 下，必须先于「令牌详情」前缀命中。
+  if (pathname.startsWith('/tokens/') && pathname.endsWith('/visibility')) return '可见性预览'
+  for (const [prefix, title] of DETAIL_TITLES) {
+    if (pathname.startsWith(prefix)) return title
+  }
+  const active = NAV_ITEMS.find((item) =>
+    item.to === '/' ? pathname === '/' : pathname.startsWith(item.to),
+  )
+  return active?.title ?? DASHBOARD.title
+}
 
 /**
  * 会话闸门：未登录只能看见登录页，已登录才能进管理台外壳。
@@ -95,11 +113,9 @@ function AppGate() {
 
 /**
  * 管理台外壳：侧栏 + TitleBar + content 区。
- * 路由只由侧栏决定（Routes 仅在 view === null 时渲染）；操作视图（工具台账/能力档案/审计详情）
- * 走 viewStack 在当前 content 区替换渲染，不写 URL，也不推 history。
+ * 页面状态全部由 URL 承载（实体 ID、分栏、筛选），刷新/分享/浏览器后退都能还原；
  * 侧栏折叠偏好存 localStorage，存储不可用时按展开渲染——偏好丢失不该白屏。
- * content 区固定 tabIndex=-1：跳转链接、视图进入/返回时把焦点交给它，避免焦点停在已消失的按钮上；
- * 同时滚回顶部，因为换了一屏内容。
+ * content 区固定 tabIndex=-1：路由切换时把焦点交给它，避免焦点停在已消失的按钮上；同时滚回顶部。
  */
 function AdminShell() {
   const { session, signOut } = useAuth()
@@ -130,107 +146,64 @@ function AdminShell() {
     document.getElementById('main-content')?.focus({ preventScroll: true })
   }
 
-  const dossierRoute = location.pathname.startsWith('/capabilities/')
-  const routeActive =
-    NAV_ITEMS.find((item) =>
-      dossierRoute
-        ? item.to === '/tools'
-        : item.to === '/'
-          ? location.pathname === '/'
-          : location.pathname.startsWith(item.to),
-    ) ?? DASHBOARD
-  const routeTitle = dossierRoute ? '能力档案' : routeActive.title
-
-  const viewApi = useAdminViewStack(routeTitle)
-  const { view, back, backLabel, clear, openDossier } = viewApi
-  const title = view === null ? routeTitle : VIEW_TITLE[view.kind]
-
-  // 进入/返回视图时内容换了一屏：滚回顶部，焦点交给 main，避免停在已消失的按钮上。
-  const viewKey = view === null ? '' : JSON.stringify(view)
-  const lastViewKey = useRef(viewKey)
+  // 换页面（路径变化）时内容换了一屏：滚回顶部，焦点交给 main；仅换 query（分栏/筛选）不动焦点。
+  const lastPath = useRef(location.pathname)
   useEffect(() => {
-    if (lastViewKey.current === viewKey) return
-    lastViewKey.current = viewKey
+    if (lastPath.current === location.pathname) return
+    lastPath.current = location.pathname
     window.scrollTo({ top: 0 })
-    document.getElementById('main-content')?.focus({ preventScroll: true })
-  }, [viewKey])
+    focusMain()
+  }, [location.pathname])
 
   return (
-    <AdminViewContext.Provider value={viewApi}>
-      <div className="shell" data-collapsed={collapsed}>
-        <a className="skip-link" href="#main-content" onClick={focusMain}>
-          跳到主要内容
-        </a>
-        <Sidebar
-          items={NAV_ITEMS}
-          collapsed={collapsed}
-          username={username}
-          onToggleCollapsed={() => setCollapsed((value) => !value)}
-          onNavigate={clear}
-          onSignOut={() => {
-            // 会话清空后闸门自动跳 /login（带 from），这里不重复导航以免两处竞速。
-            void signOut()
-          }}
-        />
-        <div className="shell-main">
-          <TitleBar title={title} />
-          <main className="content" id="main-content" tabIndex={-1}>
-            <Suspense
-              fallback={
-                <div className="page">
-                  <LoadingState rows={6} label="正在加载页面" />
-                </div>
-              }
-            >
-              {view === null ? (
-                <Routes>
-                  <Route path="/" element={<DashboardPage />} />
-                  {/* 旧深链：/review 落到审计页的「审核队列」页签。 */}
-                  <Route path="/review" element={<Navigate to="/audit?view=review" replace />} />
-                  <Route path="/tools" element={<ToolsPage />} />
-                  <Route path="/upstreams" element={<UpstreamsPage />} />
-                  {/* 旧深链：安装目录现在是「MCP 接入」页的页签。 */}
-                  <Route path="/mcp-install" element={<Navigate to="/upstreams" replace />} />
-                  <Route path="/capabilities/:id" element={<CapabilityDossierPage />} />
-                  <Route path="/groups" element={<GroupsPage />} />
-                  <Route path="/tokens" element={<TokensPage />} />
-                  <Route path="/audit" element={<AuditPage />} />
-                  <Route path="/exceptions" element={<ExceptionPage />} />
-                  <Route path="/admins" element={<AdminsPage />} />
-                  <Route path="*" element={<DashboardPage />} />
-                </Routes>
-              ) : view.kind === 'tools' ? (
-                <>
-                  <BackButton label={`返回${backLabel}`} onClick={back} />
-                  <ToolsPage
-                    initialGroup={view.group}
-                    onOpenDossier={(id) => openDossier({ id })}
-                  />
-                </>
-              ) : view.kind === 'dossier' ? (
-                <CapabilityDossier
-                  key={`dossier:${view.id}:${view.tab ?? ''}`}
-                  id={view.id}
-                  initialTab={view.tab}
-                  onBack={back}
-                  backLabel={`返回${backLabel}`}
-                />
-              ) : (
-                <AuditView
-                  key={`audit:${view.tokenId ?? ''}:${view.objectId ?? ''}:${view.eventId ?? ''}`}
-                  initial={{
-                    tokenId: view.tokenId,
-                    objectId: view.objectId,
-                    eventId: view.eventId,
-                  }}
-                  onBack={back}
-                  backLabel={`返回${backLabel}`}
-                />
-              )}
-            </Suspense>
-          </main>
-        </div>
+    <div className="shell" data-collapsed={collapsed}>
+      <a className="skip-link" href="#main-content" onClick={focusMain}>
+        跳到主要内容
+      </a>
+      <Sidebar
+        items={NAV_ITEMS}
+        collapsed={collapsed}
+        username={username}
+        onToggleCollapsed={() => setCollapsed((value) => !value)}
+        onSignOut={() => {
+          // 会话清空后闸门自动跳 /login（带 from），这里不重复导航以免两处竞速。
+          void signOut()
+        }}
+      />
+      <div className="shell-main">
+        <TitleBar title={titleForPath(location.pathname)} />
+        <main className="content" id="main-content" tabIndex={-1}>
+          <Suspense
+            fallback={
+              <div className="page">
+                <LoadingState rows={6} label="正在加载页面" />
+              </div>
+            }
+          >
+            <Routes>
+              <Route path="/" element={<DashboardPage />} />
+              {/* 旧深链：/review 落到审计页的「审核队列」页签；/mcp-install 落到接入页的安装目录分栏。 */}
+              <Route path="/review" element={<Navigate to="/audit?view=review" replace />} />
+              <Route path="/mcp-install" element={<Navigate to="/upstreams?tab=catalog" replace />} />
+              {/* 例外与可见性页已并入工具台账（原页只是只读能力清单）。 */}
+              <Route path="/exceptions" element={<Navigate to="/tools?tab=managed" replace />} />
+              <Route path="/tools" element={<ToolsPage />} />
+              <Route path="/loop" element={<LoopPage />} />
+              <Route path="/upstreams" element={<UpstreamsPage />} />
+              <Route path="/upstreams/:id" element={<UpstreamDetailPage />} />
+              <Route path="/capabilities/:id" element={<CapabilityDossierPage />} />
+              <Route path="/groups" element={<GroupsPage />} />
+              <Route path="/groups/:code" element={<GroupDetailPage />} />
+              <Route path="/tokens" element={<TokensPage />} />
+              <Route path="/tokens/:id/visibility" element={<TokenVisibilityPage />} />
+              <Route path="/tokens/:id" element={<TokenDetailPage />} />
+              <Route path="/audit" element={<AuditPage />} />
+              <Route path="/admins" element={<AdminsPage />} />
+              <Route path="*" element={<DashboardPage />} />
+            </Routes>
+          </Suspense>
+        </main>
       </div>
-    </AdminViewContext.Provider>
+    </div>
   )
 }

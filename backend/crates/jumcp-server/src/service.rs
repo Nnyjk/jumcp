@@ -65,6 +65,8 @@ pub struct Service {
     ///
     /// 只由 `crate::static_audit` 写；MCP 工具读它来跳过"调用时扫描审计库"这一步。
     static_audit: Mutex<Option<Arc<Value>>>,
+    /// `/health` 审计链判定的缓存：未认证探针每 30 秒打一次，不能每次都全表重算哈希链。
+    chain_cache: Mutex<Option<(std::time::Instant, (&'static str, Value))>>,
 }
 
 impl Service {
@@ -81,6 +83,7 @@ impl Service {
             upstreams: None,
             session_id: "default".to_string(),
             static_audit: Mutex::new(None),
+            chain_cache: Mutex::new(None),
         }
     }
     pub fn with_catalog(mut self, catalog: Catalog) -> Self {
@@ -104,6 +107,32 @@ impl Service {
     /// 读取最近一次静态审计快照；`None` 时调用方必须回退到实时计算。
     pub fn static_audit(&self) -> Option<Arc<Value>> {
         self.static_audit.lock().ok().and_then(|slot| slot.clone())
+    }
+    /// 立即重算审计链并刷新缓存：管理面 `GET /admin/audit/verify` 用它拿即时结论。
+    pub fn verify_chain_now(&self) -> (&'static str, Value) {
+        let verdict = match &self.audit {
+            Some(log) => match log.verify_chain() {
+                Ok(ChainVerdict::Valid) => ("valid", Value::Null),
+                Ok(ChainVerdict::Tampered { event_id }) => ("tampered", json!(event_id)),
+                Ok(ChainVerdict::Broken { reason }) => ("error", json!(reason)),
+                Err(e) => ("error", json!(e.message)),
+            },
+            None => ("error", json!("audit log not configured")),
+        };
+        if let Ok(mut cache) = self.chain_cache.lock() {
+            *cache = Some((std::time::Instant::now(), verdict.clone()));
+        }
+        verdict
+    }
+    /// `/health` 用的审计链判定：`CHAIN_CACHE_TTL` 内复用上次结果，过期或未命中才重算。
+    pub fn chain_verdict_cached(&self) -> (&'static str, Value) {
+        if let Ok(cache) = self.chain_cache.lock()
+            && let Some((at, verdict)) = cache.as_ref()
+            && at.elapsed() < CHAIN_CACHE_TTL
+        {
+            return verdict.clone();
+        }
+        self.verify_chain_now()
     }
     pub fn with_scope(mut self, scope: EffectiveScope) -> Self {
         self.scope = Some(scope);
@@ -392,21 +421,17 @@ pub fn health(settings: &Settings) -> Value {
     })
 }
 
+/// `/health` 审计链判定的缓存时长：探针每 30 秒打一次，60 秒内复用同一结论即可。
+const CHAIN_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// `/health` 的报告体：两个监听面共用同一份口径（各自挂一次，但内容一致）。
 ///
 /// 为什么两面都要有：healthcheck 可能打管理口也可能打 MCP 口，只在一个面应答会让
 /// 另一半的探针永远失败。报告里只有版本与审计链判定，不含任何凭据。
 pub fn health_report(service: &Service) -> Value {
     // 链被篡改时 status 仍是 200（服务确实在跑），但 audit_chain 显式报警，供看板直接着色。
-    let (chain, detail) = match &service.audit {
-        Some(log) => match log.verify_chain() {
-            Ok(ChainVerdict::Valid) => ("valid", Value::Null),
-            Ok(ChainVerdict::Tampered { event_id }) => ("tampered", json!(event_id)),
-            Ok(ChainVerdict::Broken { reason }) => ("error", json!(reason)),
-            Err(e) => ("error", json!(e.message)),
-        },
-        None => ("error", json!("audit log not configured")),
-    };
+    // 判定走缓存：`/health` 免鉴权，每次全表重算哈希链等于给匿名探针一个线性放大面。
+    let (chain, detail) = service.chain_verdict_cached();
     let mut body = json!({
         "status": "ok",
         "version": env!("CARGO_PKG_VERSION"),

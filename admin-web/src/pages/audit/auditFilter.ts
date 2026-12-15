@@ -51,13 +51,6 @@ export const EMPTY_FILTER: FilterState = {
   customTo: '',
 }
 
-/** 视图栈入口（访问令牌 / 能力档案）带入的预设筛选。 */
-export interface AuditInitialFilter {
-  tokenId?: string | undefined
-  objectId?: string | undefined
-  eventId?: string | undefined
-}
-
 /** URL 里的 surface 只认 admin/mcp，其它值（含缺省）按「全部」处理。 */
 function surfaceFromUrl(params: URLSearchParams): FilterState['surface'] {
   const value = params.get('surface')
@@ -72,21 +65,6 @@ export function filterFromUrl(params: URLSearchParams): FilterState {
     object_id: params.get('object_id') ?? '',
     object_type: params.get('object_type') ?? '',
     token_id: params.get('token_id') ?? '',
-    surface: surfaceFromUrl(params),
-  }
-}
-
-/** 视图栈入口带来的预设筛选优先；直接访问 /audit?event_id=… 时退回 URL 参数。 */
-export function initialFilter(
-  initial: AuditInitialFilter | undefined,
-  params: URLSearchParams,
-): FilterState {
-  if (initial === undefined) return filterFromUrl(params)
-  return {
-    ...EMPTY_FILTER,
-    token_id: initial.tokenId ?? '',
-    object_id: initial.objectId ?? '',
-    event_id: initial.eventId ?? '',
     surface: surfaceFromUrl(params),
   }
 }

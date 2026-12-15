@@ -3,7 +3,7 @@ import { Card } from '../../components/Card'
 import { Field } from '../../components/Field'
 import { WINDOW_OPTIONS } from '../../constants'
 import { toolGroupLabel as groupCodeLabel } from '../../labels'
-import { CATEGORY_OPTIONS, HEALTH_OPTIONS, RISK_OPTIONS } from './toolFormat'
+import { CATEGORY_OPTIONS, HEALTH_OPTIONS, RISK_OPTIONS, STATUS_OPTIONS } from './toolFormat'
 
 /** 工具清单筛选条：全部条件由页面持有，这里只负责渲染与回调。 */
 export function ToolFilterBar({
@@ -15,6 +15,9 @@ export function ToolFilterBar({
   onRiskChange,
   category,
   onCategoryChange,
+  status,
+  onStatusChange,
+  statusEnabled,
   groupFilter,
   onGroupFilterChange,
   q,
@@ -34,6 +37,10 @@ export function ToolFilterBar({
   onRiskChange: (risk: '' | CapabilityRisk) => void
   category: string
   onCategoryChange: (category: string) => void
+  status: string
+  onStatusChange: (status: string) => void
+  /** 内置工具没有生命周期；内置分栏下隐藏该下拉，避免选了却不生效。 */
+  statusEnabled: boolean
   groupFilter: string
   onGroupFilterChange: (group: string) => void
   q: string
@@ -100,6 +107,21 @@ export function ToolFilterBar({
             ))}
           </select>
         </Field>
+        {statusEnabled && (
+          <Field label="生命周期">
+            <select
+              className="select"
+              value={status}
+              onChange={(event) => onStatusChange(event.target.value)}
+            >
+              {STATUS_OPTIONS.map((option) => (
+                <option key={option.value} value={option.value}>
+                  {option.label}
+                </option>
+              ))}
+            </select>
+          </Field>
+        )}
         <Field label="组">
           <select
             className="select"

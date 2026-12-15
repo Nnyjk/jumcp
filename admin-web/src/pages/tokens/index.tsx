@@ -1,5 +1,6 @@
 import { gsap } from 'gsap'
 import { useMemo, useState } from 'react'
+import { useSearchParams } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   deleteAccessToken,
@@ -41,7 +42,22 @@ export default function TokensPage() {
   const [deleteError, setDeleteError] = useState<string | undefined>(undefined)
   const [revokeError, setRevokeError] = useState<string | undefined>(undefined)
   const [reissueError, setReissueError] = useState<string | undefined>(undefined)
-  const [statusFilter, setStatusFilter] = useState<'' | AccessTokenStatus>('')
+  const [searchParams, setSearchParams] = useSearchParams()
+  /** 状态与组筛选写 URL：组详情页「令牌数」跳进来时直接落在同一组。 */
+  const groupFilter = searchParams.get('group') ?? ''
+  const statusParam = searchParams.get('status') ?? ''
+  const statusFilter: '' | AccessTokenStatus = STATUS_FILTERS.some(
+    (option) => option.value === statusParam,
+  )
+    ? (statusParam as '' | AccessTokenStatus)
+    : ''
+
+  const setParam = (key: string, value: string) => {
+    const next = new URLSearchParams(searchParams)
+    if (value === '') next.delete(key)
+    else next.set(key, value)
+    setSearchParams(next, { replace: true })
+  }
 
   const tokensQuery = useQuery({
     queryKey: ['access-tokens'],
@@ -72,8 +88,12 @@ export default function TokensPage() {
 
   const visibleTokens = useMemo(() => {
     const items = tokensQuery.data?.items ?? []
-    return statusFilter === '' ? items : items.filter((item) => item.status === statusFilter)
-  }, [tokensQuery.data, statusFilter])
+    return items.filter(
+      (item) =>
+        (statusFilter === '' || item.status === statusFilter) &&
+        (groupFilter === '' || item.groups.includes(groupFilter)),
+    )
+  }, [tokensQuery.data, statusFilter, groupFilter])
 
   /**
    * 动效触发约束：卡片网格进场 stagger 仅在卡片集合（ID 与状态）发生增删或筛选变化时触发，
@@ -148,6 +168,8 @@ export default function TokensPage() {
       setReissueTarget(null)
       setReissueError(undefined)
       setKnownSecrets((current) => ({ ...current, [result.item.id]: result.token }))
+      // 剪贴板在非安全上下文可能被拒；明文只返回一次，必须落到一次性明文弹层供手动复制。
+      setCreated(result)
       void copyMcpConfig(result.item, result.token)
       refreshTokens()
     },
@@ -224,7 +246,9 @@ export default function TokensPage() {
             ? tokensQuery.isError
               ? '查询失败'
               : '查询中'
-            : `${tokensQuery.data.total} 个访问令牌`
+            : statusFilter === '' && groupFilter === ''
+              ? `${tokensQuery.data.total} 个访问令牌`
+              : `显示 ${visibleTokens.length} / 共 ${tokensQuery.data.total} 个访问令牌`
         }
         actions={
           <button
@@ -251,7 +275,7 @@ export default function TokensPage() {
                 key={option.value}
                 type="button"
                 aria-pressed={statusFilter === option.value}
-                onClick={() => setStatusFilter(option.value)}
+                onClick={() => setParam('status', option.value)}
               >
                 {option.label}
                 <span className="segmented-count">{statusCounts[option.value]}</span>
@@ -259,6 +283,19 @@ export default function TokensPage() {
             ))}
           </div>
         </div>
+        {groupFilter !== '' && (
+          <div className="token-usage">
+            <span className="token-usage-label">组筛选</span>
+            <code className="code-chip">{groupFilter}</code>
+            <button
+              type="button"
+              className="btn btn-subtle btn-sm"
+              onClick={() => setParam('group', '')}
+            >
+              清除
+            </button>
+          </div>
+        )}
 
         {tokensQuery.isPending && <LoadingState rows={6} label="正在加载访问令牌" />}
         {tokensQuery.isError && <ErrorState error={tokensQuery.error} />}
@@ -286,7 +323,7 @@ export default function TokensPage() {
               <button
                 type="button"
                 className="btn btn-secondary"
-                onClick={() => setStatusFilter('')}
+                onClick={() => setParam('status', '')}
               >
                 清空状态筛选
               </button>

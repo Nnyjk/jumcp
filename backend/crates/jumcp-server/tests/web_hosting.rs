@@ -5,9 +5,24 @@
 //! 直接拉起真实二进制，既无竞态，也真的验证了"配置非法 → 非零退出"。
 
 use std::process::Command;
+use std::sync::LazyLock;
 
 /// 与 `jumcp_core::registry::admins::BOOTSTRAP_ADMIN_REQUIRED` 逐字一致。
 const BOOTSTRAP_MESSAGE: &str = "JUMCP_ADMIN_USERNAME/JUMCP_ADMIN_PASSWORD 未设置：首次启动必须提供初始管理员账号（密码至少 12 位）";
+
+/// 进程级共享的有效策略文件：`Settings::from_env` 现在缺策略文件即拒绝启动。
+static POLICY_FILE: LazyLock<String> = LazyLock::new(|| {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("policy.toml");
+    std::fs::write(&path, "tenant_budget_cap = 2000\n").unwrap();
+    let path = path.to_string_lossy().into_owned();
+    // 目录需活到测试进程结束，交给 OS 临时目录清理。
+    std::mem::forget(dir);
+    path
+});
+fn policy_file() -> &'static str {
+    &POLICY_FILE
+}
 
 fn bin() -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_jumcp-server"));
@@ -29,8 +44,29 @@ fn bin() -> Command {
             "JUMCP_TRANSPORT_KEY",
             "3333333333333333333333333333333333333333333333333333333333333333",
         )
-        .env("JUMCP_MCP_CONFIG_FILE", "nonexistent/policy.toml");
+        .env("JUMCP_MCP_CONFIG_FILE", policy_file());
     cmd
+}
+
+/// 策略文件缺失必须在启动期拒绝，不能静默按空策略运行。
+#[test]
+fn startup_rejects_missing_policy_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = bin()
+        .env(
+            "JUMCP_MCP_CONFIG_FILE",
+            dir.path().join("missing-policy.toml"),
+        )
+        .env("JUMCP_MCP_AUDIT_PATH", dir.path().join("audit.sqlite3"))
+        .env(
+            "JUMCP_MCP_REGISTRY_PATH",
+            dir.path().join("registry.sqlite3"),
+        )
+        .output()
+        .expect("启动 jumcp-server");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "缺策略文件必须非零退出: {stderr}");
+    assert!(stderr.contains("策略配置文件不存在或不是文件"), "{stderr}");
 }
 
 /// 目录存在但没构建产物：必须在监听端口前失败，且错误说得清是 `index.html` 的问题。

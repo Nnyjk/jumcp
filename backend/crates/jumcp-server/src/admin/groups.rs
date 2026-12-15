@@ -869,21 +869,25 @@ pub(super) async fn update_group_exposure(
         }
         rules.push((id.clone(), changes));
     }
-    if grants.len().saturating_add(rules.len()) > GROUP_TOOL_RULE_MAX * 4 {
+    let rule_total: usize = rules
+        .iter()
+        .map(|(_, changes)| changes.len())
+        .sum::<usize>();
+    if grants.len().saturating_add(rule_total) > GROUP_TOOL_RULE_MAX * 4 {
         return Err(reject(
             &state,
             &actor,
             McpError::validation(format!(
                 "单次最多提交 {} 条暴露变更（收到 {}）",
                 GROUP_TOOL_RULE_MAX * 4,
-                grants.len() + rules.len()
+                grants.len() + rule_total
             )),
             json!({"surface": SURFACE, "group": code, "field": "upstreams|tools"}),
         ));
     }
-    let upstream_changes = state
+    let (upstream_changes, rule_changes) = state
         .store
-        .apply_group_upstreams(&code, &grants, &actor)
+        .apply_group_exposure(&code, &grants, &rules, &actor)
         .map_err(|e| {
             reject(
                 &state,
@@ -892,22 +896,6 @@ pub(super) async fn update_group_exposure(
                 json!({"surface": SURFACE, "group": code}),
             )
         })?;
-    let mut rule_changes: Vec<Value> = Vec::new();
-    for (id, changes) in &rules {
-        rule_changes.extend(
-            state
-                .store
-                .apply_group_tool_rules(&code, id, changes, &actor)
-                .map_err(|e| {
-                    reject(
-                        &state,
-                        &actor,
-                        e,
-                        json!({"surface": SURFACE, "group": code, "upstream_id": id}),
-                    )
-                })?,
-        );
-    }
     let view = exposure_view(&state, &code).map_err(|e| {
         reject(
             &state,

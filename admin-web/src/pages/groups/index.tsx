@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react'
+import { Link, useSearchParams } from 'react-router-dom'
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { deleteGroup, fetchGroups } from '../../api/admin'
 import { GROUPS_KEY, indexRoles, useRolesQuery } from '../../api/queries'
@@ -12,12 +13,14 @@ import { NoticeLayer } from '../../components/NoticeLayer'
 import { EmptyState, ErrorState, LoadingState, PageShell } from '../../components/PageShell'
 import type { Notice } from '../../notice'
 import { GROUP_SOURCE_LABEL } from '../../labels'
-import { useAdminView } from '../../viewStack'
+import { EntityLink } from '../../components/EntityLink'
+import { paths } from '../../navigation'
 import { GroupForm } from './GroupForm'
 import { ExposureDialog } from './ExposureDialog'
 import {
   EMPTY_FILTER,
   SOURCE_OPTIONS,
+  filterFromParams,
   filterToQuery,
   groupDeleteMessage,
   type EditorTarget,
@@ -25,14 +28,15 @@ import {
 } from './groupFilter'
 export default function GroupsPage() {
   const queryClient = useQueryClient()
-  const { openTools } = useAdminView()
+  const [searchParams, setSearchParams] = useSearchParams()
   const [notice, setNotice] = useState<Notice | undefined>(undefined)
   const [editor, setEditor] = useState<EditorTarget | null>(null)
   const [exposureTarget, setExposureTarget] = useState<GroupItem | null>(null)
   const [deleteTarget, setDeleteTarget] = useState<GroupItem | null>(null)
   const [deleteError, setDeleteError] = useState<string | undefined>(undefined)
-  const [draftFilter, setDraftFilter] = useState<GroupFilter>(EMPTY_FILTER)
-  const [filter, setFilter] = useState<GroupFilter>(EMPTY_FILTER)
+  const [initialFilter] = useState(() => filterFromParams(searchParams))
+  const [draftFilter, setDraftFilter] = useState<GroupFilter>(initialFilter)
+  const [filter, setFilter] = useState<GroupFilter>(initialFilter)
 
   const rolesQuery = useRolesQuery()
   const hasFilter = filter.q.trim() !== '' || filter.source !== '' || filter.role !== ''
@@ -104,7 +108,9 @@ export default function GroupsPage() {
       width: '190px',
       cell: (row) => (
         <span className="cell-stack">
-          <span>{row.name}</span>
+          <EntityLink kind="group" id={row.code} title={row.code}>
+            {row.name}
+          </EntityLink>
           <span className="cell-sub mono">{row.code}</span>
         </span>
       ),
@@ -166,9 +172,12 @@ export default function GroupsPage() {
       header: '能力数',
       width: '84px',
       cell: (row) => (
-        <Badge tone="neutral" title={`该组被 ${row.capability_count} 个受管能力引用`}>
-          {row.capability_count}
-        </Badge>
+        <Link
+          to={paths.tools({ group: row.code })}
+          title={`查看该组被 ${row.capability_count} 个受管能力引用`}
+        >
+          <Badge tone="neutral">{row.capability_count}</Badge>
+        </Link>
       ),
     },
     {
@@ -176,9 +185,12 @@ export default function GroupsPage() {
       header: '令牌数',
       width: '84px',
       cell: (row) => (
-        <Badge tone="neutral" title={`该组被 ${row.token_count} 个访问令牌引用`}>
-          {row.token_count}
-        </Badge>
+        <Link
+          to={paths.tokens({ group: row.code })}
+          title={`查看该组被 ${row.token_count} 个访问令牌引用`}
+        >
+          <Badge tone="neutral">{row.token_count}</Badge>
+        </Link>
       ),
     },
     {
@@ -188,15 +200,14 @@ export default function GroupsPage() {
       sticky: true,
       cell: (row) => (
         <div className="row-actions">
-          <button
-            type="button"
+          <EntityLink
+            kind="group"
+            id={row.code}
             className="btn btn-secondary btn-sm"
-            title={`查看 ${row.name} 的受管能力`}
-            aria-label={`查看 ${row.name} 的受管能力`}
-            onClick={() => openTools({ group: row.code })}
+            title={`查看 ${row.name} 的组详情`}
           >
-            查看
-          </button>
+            详情
+          </EntityLink>
           {/* 暴露矩阵与组来源无关：任何组都能被授予上游与工具，basic 也是普通可授权组。 */}
           <button
             type="button"
@@ -248,9 +259,20 @@ export default function GroupsPage() {
         : '查询中'
       : `${groupsQuery.data.total} 个组${hasFilter ? ' · 已筛选' : ''} · 策略组来自 config/policy.toml，内置组由后端内置定义；受管组由管理台维护 · 任何组都可授权上游与工具`
 
+  const syncFilterUrl = (next: GroupFilter) => {
+    const params = new URLSearchParams(searchParams)
+    const values = { q: next.q.trim(), source: next.source, role: next.role }
+    for (const [key, value] of Object.entries(values)) {
+      if (value === '') params.delete(key)
+      else params.set(key, value)
+    }
+    setSearchParams(params, { replace: true })
+  }
+
   const clearFilter = () => {
     setDraftFilter(EMPTY_FILTER)
     setFilter(EMPTY_FILTER)
+    syncFilterUrl(EMPTY_FILTER)
   }
 
   return (
@@ -263,6 +285,7 @@ export default function GroupsPage() {
           onSubmit={(event) => {
             event.preventDefault()
             setFilter(draftFilter)
+            syncFilterUrl(draftFilter)
           }}
         >
           <Field label="搜索">

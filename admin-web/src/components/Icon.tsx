@@ -10,6 +10,7 @@ import type { ReactNode } from 'react'
 export type IconName =
   | 'logo'
   | 'dashboard'
+  | 'loop'
   | 'audit'
   | 'exception'
   | 'account'
@@ -42,6 +43,14 @@ const PATHS: Record<IconName, ReactNode> = {
       <rect x="13.4" y="3.4" width="7.2" height="7.2" rx="1.6" />
       <rect x="3.4" y="13.4" width="7.2" height="7.2" rx="1.6" />
       <rect x="13.4" y="13.4" width="7.2" height="7.2" rx="1.6" />
+    </>
+  ),
+  loop: (
+    <>
+      <path d="M4.2 9.4A8 8 0 0 1 17.8 5" />
+      <path d="M18 3.2v4.4h-4.4" />
+      <path d="M19.8 14.6A8 8 0 0 1 6.2 19" />
+      <path d="M6 20.8v-4.4h4.4" />
     </>
   ),
   audit: (

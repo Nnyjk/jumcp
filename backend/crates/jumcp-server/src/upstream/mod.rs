@@ -57,6 +57,9 @@ pub struct UpstreamFailure {
     pub message: String,
     /// 审计 outcome：超时/结果未知用 `unknown`，其余 `error`。
     pub outcome: &'static str,
+    /// 连接本身已不可复用（网络/HTTP/stdio 管道/超时）：调用方应丢弃池中连接。
+    /// JSON-RPC 业务错误（如上游返回 error 对象）不置位，连接仍可复用。
+    pub transport_broken: bool,
     pub definition_hash: String,
 }
 
@@ -67,14 +70,20 @@ impl UpstreamFailure {
             code: code.into(),
             message: message.into(),
             outcome: "error",
+            transport_broken: false,
             definition_hash: String::new(),
         }
     }
     fn unknown(upstream_id: &str, code: &str, message: impl Into<String>) -> Self {
         Self {
             outcome: "unknown",
+            transport_broken: true,
             ..Self::error(upstream_id, code, message)
         }
+    }
+    fn broken(mut self) -> Self {
+        self.transport_broken = true;
+        self
     }
     fn with_hash(mut self, hash: &str) -> Self {
         self.definition_hash = hash.to_string();
@@ -172,6 +181,8 @@ pub struct UpstreamManager {
     inner: Mutex<Inner>,
     /// 每个上游一把建连锁：并发请求不会为同一上游拉起两个 stdio 进程/两条初始化链。
     connect_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+    /// 每个上游一把工具拉取锁：缓存过期时并发 `tools/list` 只实际拉一次。
+    tools_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     /// 内置 MCP 端点：URL 命中其 base 时注入进程内 Bearer token（见 builtin 模块）。
     builtin: Option<BuiltinEndpoint>,
 }
@@ -198,6 +209,7 @@ impl UpstreamManager {
             http,
             inner: Mutex::new(Inner::default()),
             connect_locks: Mutex::new(HashMap::new()),
+            tools_locks: Mutex::new(HashMap::new()),
             builtin: None,
         }
     }
@@ -219,6 +231,11 @@ impl UpstreamManager {
 
     fn lock_for(&self, id: &str) -> Arc<AsyncMutex<()>> {
         let mut locks = self.connect_locks.lock().unwrap_or_else(|e| e.into_inner());
+        locks.entry(id.to_string()).or_default().clone()
+    }
+
+    fn tools_lock_for(&self, id: &str) -> Arc<AsyncMutex<()>> {
+        let mut locks = self.tools_locks.lock().unwrap_or_else(|e| e.into_inner());
         locks.entry(id.to_string()).or_default().clone()
     }
 
@@ -248,6 +265,8 @@ impl UpstreamManager {
         self.invalidate(id);
         let mut locks = self.connect_locks.lock().unwrap_or_else(|e| e.into_inner());
         locks.remove(id);
+        let mut tools_locks = self.tools_locks.lock().unwrap_or_else(|e| e.into_inner());
+        tools_locks.remove(id);
     }
 
     /// 名字是否可能被路由到某个启用上游：纯 SQLite 判定，**不建连、不拉取**。
@@ -398,19 +417,28 @@ impl UpstreamManager {
         Ok(None)
     }
 
+    /// 缓存未过期且指纹一致时返回缓存工具清单。
+    fn fresh_tools(&self, id: &str, generation: &str) -> Option<Vec<UpstreamTool>> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = inner.tools.get(id)?;
+        (entry.generation == generation && entry.fetched_at.elapsed() < TOOLS_TTL)
+            .then(|| entry.tools.clone())
+    }
+
     /// 单个上游的工具（缓存命中直接返回；过期/缺失则重新拉取，失败保留旧工具）。
     ///
     /// 失败也刷新 `fetched_at`：失败的上游在 TTL 内不重复打点（避免每个 `tools/list` 都
     /// 等一次超时），但保留旧工具并把状态标成 `degraded`，不影响其他上游。
     async fn tools_for(&self, def: &McpUpstream) -> Vec<UpstreamTool> {
         let generation = def.definition_hash();
-        let now = Instant::now();
-        if let Ok(inner) = self.inner.lock()
-            && let Some(entry) = inner.tools.get(&def.id)
-            && entry.generation == generation
-            && now.duration_since(entry.fetched_at) < TOOLS_TTL
-        {
-            return entry.tools.clone();
+        if let Some(tools) = self.fresh_tools(&def.id, &generation) {
+            return tools;
+        }
+        // 同一上游的并发拉取串行化：第一个请求真实拉取并写缓存，其余命中缓存。
+        let lock = self.tools_lock_for(&def.id);
+        let _guard = lock.lock().await;
+        if let Some(tools) = self.fresh_tools(&def.id, &generation) {
+            return tools;
         }
         let outcome = self.fetch_tools(def).await;
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -460,7 +488,13 @@ impl UpstreamManager {
                 entry.fetched_at = Instant::now();
                 entry.last_checked_at = now_iso();
                 entry.failure = Some((failure.message, failure.outcome));
-                entry.tools.clone()
+                let tools = entry.tools.clone();
+                drop(inner);
+                // 只有传输层失败才丢连接；上游正常返回的业务错误不影响复用。
+                if failure.transport_broken {
+                    self.drop_pooled(&def.id);
+                }
+                tools
             }
         }
     }
@@ -610,8 +644,10 @@ impl UpstreamManager {
         match client.call(&def.id, &call.tool, arguments).await {
             Ok(result) => Ok((result, generation)),
             Err(failure) => {
-                // 传输层失败后不复用可能已坏掉的连接：下一次调用重新建连/拉起进程。
-                self.drop_pooled(&def.id);
+                // 传输层失败后才不复用可能已坏掉的连接；JSON-RPC 业务错误保持连接复用。
+                if failure.transport_broken {
+                    self.drop_pooled(&def.id);
+                }
                 Err(failure.with_hash(&generation))
             }
         }

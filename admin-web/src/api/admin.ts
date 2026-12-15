@@ -45,6 +45,7 @@ import type {
   RolePage,
   TokenOptions,
   ToolCallsPage,
+  ToolCandidatesPayload,
   ToolStatsPayload,
   TransportKey,
   UpdatedCapabilityDefinition,
@@ -143,6 +144,18 @@ export async function fetchToolStats(
 ): Promise<ToolStatsPayload> {
   return request<ToolStatsPayload>('/admin/tools/stats', {
     params: { window_days: windowDays, limit: TOOL_STATS_LIMIT },
+    signal,
+  })
+}
+
+/** 定制化工具候选：窗口 1..30 天、条数 1..200，由后端夹紧。 */
+export async function fetchToolCandidates(
+  windowDays: number,
+  limit: number,
+  signal?: AbortSignal,
+): Promise<ToolCandidatesPayload> {
+  return request<ToolCandidatesPayload>('/admin/tools/candidates', {
+    params: { window_days: windowDays, limit },
     signal,
   })
 }

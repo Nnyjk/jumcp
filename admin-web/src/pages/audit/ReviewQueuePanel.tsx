@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { useSearchParams } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { fetchAdminMe, fetchReviewQueue, rejectCapability, submitCapability } from '../../api/admin'
 import { groupLabel, useGroupIndex } from '../../api/queries'
@@ -12,7 +13,7 @@ import { SubmitConfirmDialog } from '../../components/SubmitConfirmDialog'
 import { DASH, formatDateTime, formatWaitSince } from '../../format'
 import { TOOL_KIND_LABEL } from '../../labels'
 import { noticeFromError, type Notice } from '../../notice'
-import { useAdminView } from '../../viewStack'
+import { EntityLink } from '../../components/EntityLink'
 import { gsap } from 'gsap'
 import { MOTION_DURATION, MOTION_EASE, useGsapScope } from '../../motion/useGsap'
 import { PublishDialog } from './PublishDialog'
@@ -29,9 +30,16 @@ type Dialog =
 /** 审核队列视图：待审批与未提交草稿两个队列共用一次 GET /admin/review-queue 的快照。 */
 export function ReviewQueuePanel() {
   const queryClient = useQueryClient()
-  const { openDossier } = useAdminView()
+  const [searchParams, setSearchParams] = useSearchParams()
   const [notice, setNotice] = useState<Notice | undefined>(undefined)
-  const [tab, setTab] = useState<QueueTab>('review')
+  // 队列分段是路由状态：`?view=review&queue=draft` 才能深链/刷新还原到草稿队列。
+  const tab: QueueTab = searchParams.get('queue') === 'draft' ? 'draft' : 'review'
+  const setTab = (next: QueueTab) => {
+    const params = new URLSearchParams(searchParams)
+    if (next === 'draft') params.set('queue', 'draft')
+    else params.delete('queue')
+    setSearchParams(params, { replace: true })
+  }
   const [dialog, setDialog] = useState<Dialog>(null)
 
   const queueQuery = useQuery({
@@ -115,7 +123,9 @@ export function ReviewQueuePanel() {
         row.group === '' ? (
           DASH
         ) : (
-          <span title={row.group}>{groupLabel(groupIndex, row.group)}</span>
+          <EntityLink kind="group" id={row.group} title={row.group}>
+            {groupLabel(groupIndex, row.group)}
+          </EntityLink>
         ),
     },
     { key: 'risk', header: '风险', width: '76px', cell: (row) => <RiskBadge risk={row.risk} /> },
@@ -154,14 +164,15 @@ export function ReviewQueuePanel() {
       sticky: true,
       cell: (row) => (
         <div className="row-actions">
-          <button
-            type="button"
+          <EntityLink
+            kind="capability"
+            id={row.id}
+            tab="approval"
             className="btn btn-secondary btn-sm"
-            onClick={() => openDossier({ id: row.id, tab: 'approval' })}
-            aria-label={`查看 ${row.id} v${row.version} 的审批详情`}
+            ariaLabel={`查看 ${row.id} v${row.version} 的审批详情`}
           >
             详情
-          </button>
+          </EntityLink>
           <button
             type="button"
             className="btn btn-primary btn-sm"
@@ -196,7 +207,9 @@ export function ReviewQueuePanel() {
         row.group === '' ? (
           DASH
         ) : (
-          <span title={row.group}>{groupLabel(groupIndex, row.group)}</span>
+          <EntityLink kind="group" id={row.group} title={row.group}>
+            {groupLabel(groupIndex, row.group)}
+          </EntityLink>
         ),
     },
     { key: 'risk', header: '风险', width: '76px', cell: (row) => <RiskBadge risk={row.risk} /> },
@@ -222,14 +235,15 @@ export function ReviewQueuePanel() {
       sticky: true,
       cell: (row) => (
         <div className="row-actions">
-          <button
-            type="button"
+          <EntityLink
+            kind="capability"
+            id={row.id}
+            tab="approval"
             className="btn btn-secondary btn-sm"
-            onClick={() => openDossier({ id: row.id, tab: 'approval' })}
-            aria-label={`查看 ${row.id} v${row.version} 的审批详情`}
+            ariaLabel={`查看 ${row.id} v${row.version} 的审批详情`}
           >
             详情
-          </button>
+          </EntityLink>
           <button
             type="button"
             className="btn btn-primary btn-sm"

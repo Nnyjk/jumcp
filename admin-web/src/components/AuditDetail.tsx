@@ -20,6 +20,7 @@ import {
   errorCodeText,
 } from '../labels'
 import { DetailField, DetailGrid } from './DetailGrid'
+import { AuditObjectLink } from './AuditObjectLink'
 import { CodeBlock, JsonBlock } from './JsonBlock'
 import { InfoBar } from './InfoBar'
 
@@ -117,18 +118,29 @@ export function AuditDetail({ event }: { event: AuditEnvelope }) {
           {dashText(event.actor.source)}
         </DetailField>
         <DetailField label="令牌 ID" mono title="actor.token_id">
-          {dashText(event.actor.token_id)}
+          {(event.actor.token_id ?? '').trim() === '' ? (
+            DASH
+          ) : (
+            <AuditObjectLink type="token" id={event.actor.token_id ?? ''}>
+              {event.actor.token_id}
+            </AuditObjectLink>
+          )}
         </DetailField>
         {structured && (
           <DetailField
             label="对象"
             title={payload.object_id ?? payload.object_type}
           >
-            {(payload.object_type === undefined ? DASH : OBJECT_TYPE_LABEL[payload.object_type]) +
-              ' '}
-            {payload.object_type === 'group' && payload.object_id !== undefined
-              ? groupLabel(groupIndex, payload.object_id)
-              : (payload.object_id ?? DASH)}
+            {payload.object_type === undefined ? DASH : OBJECT_TYPE_LABEL[payload.object_type]}{' '}
+            {payload.object_id === undefined ? (
+              DASH
+            ) : (
+              <AuditObjectLink type={payload.object_type} id={payload.object_id}>
+                {payload.object_type === 'group'
+                  ? groupLabel(groupIndex, payload.object_id)
+                  : payload.object_id}
+              </AuditObjectLink>
+            )}
           </DetailField>
         )}
         {structured && (

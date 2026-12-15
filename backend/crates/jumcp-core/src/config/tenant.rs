@@ -4,6 +4,9 @@ use super::{BASIC_GROUP_NAME, LEGACY_BUILTIN_GROUP_NAME, MAX_GROUPS, validate_di
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
+/// 运行期预算下限：低于它的请求一律 `MCP_BUDGET_EXCEEDED`，启动校验必须与运行期一致。
+pub const MIN_BUDGET: i64 = 800;
+
 /// 策略里的组定义：`code` 是唯一权限标识，`name` 只是中文展示名。
 ///
 /// `[[groups]]` 只写 `name` 时按 code 处理，展示名等于 code
@@ -185,6 +188,12 @@ impl TenantPolicy {
         if self.groups.len() > MAX_GROUPS {
             return Err(format!("组数 {} 超过上限 {MAX_GROUPS}", self.groups.len()));
         }
+        if self.tenant_budget_cap < MIN_BUDGET {
+            return Err(format!(
+                "tenant_budget_cap {} 小于运行期下限 {MIN_BUDGET}",
+                self.tenant_budget_cap
+            ));
+        }
         let mut registered = HashSet::new();
         // `basic` 是代码内置的注册组：角色默认组/令牌都可以直接引用它。
         registered.insert(BASIC_GROUP_NAME.to_string());
@@ -214,8 +223,11 @@ impl TenantPolicy {
                     return Err(format!("角色 {role_name} 引用未注册组: {g}"));
                 }
             }
-            if defn.default_budget <= 0 {
-                return Err(format!("角色 {role_name} default_budget 非法"));
+            if defn.default_budget < MIN_BUDGET {
+                return Err(format!(
+                    "角色 {role_name} default_budget {} 小于运行期下限 {MIN_BUDGET}",
+                    defn.default_budget
+                ));
             }
         }
         Ok(())

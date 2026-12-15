@@ -323,6 +323,42 @@ export interface ToolStatsPayload {
   tools: ToolStatsRow[]
 }
 
+/** 候选聚合族：决定建议模板的标识与证据含义。 */
+export type CandidateFamily = 'sql' | 'file' | 'http' | 'tool'
+
+/** GET /admin/tools/candidates 的单条候选。 */
+export interface ToolCandidate {
+  /** 聚合对象：SQL 表名 / 文件路径 / host+path / 上游工具。 */
+  subject: string
+  family: CandidateFamily
+  upstream_id: string
+  upstream_tool: string
+  score: number
+  calls: number
+  longest_segment: number
+  refined_calls: number
+  failures: number
+  distinct_tokens: number
+  /** 后端给出的加减分理由，原样展示，不在前端重算。 */
+  reasons: string[]
+  last_call_at: string | null
+  last_outcome: string | null
+  /** 最近一次调用的入参原文；缺证据时为 null。 */
+  last_arguments: unknown
+}
+
+export interface ToolCandidatesPayload {
+  /** live=本次现扫审计；scheduled=后台快照。 */
+  source: 'live' | 'scheduled'
+  generated_at: string
+  scanned_calls: number
+  window: ToolStatsWindow
+  /** 评分权重随结果回显，用于解释分项。 */
+  weights: Record<string, number>
+  truncated: boolean
+  candidates: ToolCandidate[]
+}
+
 /** GET /admin/tools/{id}/calls 的单条调用记录。 */
 export interface ToolCallRecord {
   event_id: string
@@ -516,7 +552,6 @@ export interface AccessTokenItem {
   tenant: string
   role: string
   groups: string[]
-  builtin_tools: string[]
   source: string
   caller: string
   status: AccessTokenStatus

@@ -12,22 +12,36 @@ import { Field } from '../../components/Field'
 import { ErrorState } from '../../components/PageShell'
 import { noticeFromError } from '../../notice'
 
+/** 新建草案的预填值：候选固化入口只提供证据，不替管理员决定组与参数。 */
+export interface CapabilityPreset {
+  templateId?: string | undefined
+  group?: string | undefined
+  upstream?: string | undefined
+  tool?: string | undefined
+  database?: string | undefined
+  description?: string | undefined
+  sql?: string | undefined
+  paramsText?: string | undefined
+}
+
 /** 新建能力草案：模板 ID、组与执行目标必填，params 以 JSON 文本录入并在此校验。 */
 export function CreateCapabilityForm({
+  preset,
   onCreated,
   onError,
 }: {
+  preset?: CapabilityPreset | undefined
   onCreated: (created: { id: string; version: number; definition_hash: string }) => void
   onError: (error: unknown) => void
 }) {
-  const [templateId, setTemplateId] = useState('')
-  const [group, setGroup] = useState('')
-  const [upstream, setUpstream] = useState('')
-  const [tool, setTool] = useState('query')
-  const [database, setDatabase] = useState('')
-  const [description, setDescription] = useState('')
-  const [sql, setSql] = useState('')
-  const [paramsText, setParamsText] = useState('')
+  const [templateId, setTemplateId] = useState(preset?.templateId ?? '')
+  const [group, setGroup] = useState(preset?.group ?? '')
+  const [upstream, setUpstream] = useState(preset?.upstream ?? '')
+  const [tool, setTool] = useState(preset?.tool ?? 'query')
+  const [database, setDatabase] = useState(preset?.database ?? '')
+  const [description, setDescription] = useState(preset?.description ?? '')
+  const [sql, setSql] = useState(preset?.sql ?? '')
+  const [paramsText, setParamsText] = useState(preset?.paramsText ?? '')
   const [formError, setFormError] = useState<string | undefined>(undefined)
 
   const groupsQuery = useGroupsQuery()

@@ -58,6 +58,40 @@ fn lookup_in_dir(dir: &Path, name: &str) -> Option<PathBuf> {
     None
 }
 
+/// stdio 单行响应上限：上游一直不发换行时，缓冲区不能无限增长。
+const MAX_RESPONSE_LINE_BYTES: usize = 8 * 1024 * 1024;
+
+/// 读一行（含换行）到 `buf`；返回本次读取的字节数，0 表示 EOF。
+///
+/// 与 `read_line` 的差别是带上限：超过 `MAX_RESPONSE_LINE_BYTES` 直接报错而不是继续扩容。
+async fn read_line_bounded(
+    reader: &mut BufReader<ChildStdout>,
+    buf: &mut Vec<u8>,
+) -> Result<usize, std::io::Error> {
+    buf.clear();
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return Ok(buf.len());
+        }
+        let take = available
+            .iter()
+            .position(|b| *b == b'\n')
+            .map_or(available.len(), |pos| pos + 1);
+        if buf.len() + take > MAX_RESPONSE_LINE_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("stdio 上游响应单行超过 {MAX_RESPONSE_LINE_BYTES} 字节上限"),
+            ));
+        }
+        buf.extend_from_slice(&available[..take]);
+        reader.consume(take);
+        if buf.last() == Some(&b'\n') {
+            return Ok(buf.len());
+        }
+    }
+}
+
 pub(super) struct StdioTransport {
     io: AsyncMutex<StdioIo>,
     upstream_id: String,
@@ -100,12 +134,13 @@ impl StdioTransport {
                 "MCP_UPSTREAM_UNREACHABLE",
                 format!("stdio 上游启动失败: {e}"),
             )
+            .broken()
         })?;
         let stdin = child.stdin.take().ok_or_else(|| {
-            UpstreamFailure::error(&def.id, "MCP_UPSTREAM_ERROR", "stdio 上游缺少 stdin")
+            UpstreamFailure::error(&def.id, "MCP_UPSTREAM_ERROR", "stdio 上游缺少 stdin").broken()
         })?;
         let stdout = child.stdout.take().ok_or_else(|| {
-            UpstreamFailure::error(&def.id, "MCP_UPSTREAM_ERROR", "stdio 上游缺少 stdout")
+            UpstreamFailure::error(&def.id, "MCP_UPSTREAM_ERROR", "stdio 上游缺少 stdout").broken()
         })?;
         Ok(Self {
             io: AsyncMutex::new(StdioIo {
@@ -127,12 +162,23 @@ impl StdioTransport {
                     format!("请求序列化失败: {e}"),
                 )
             })?;
-        let mut io = self.io.lock().await;
-        io.stdin
-            .write_all(format!("{line}\n").as_bytes())
-            .await
-            .map_err(|e| self.io_failure(&e))?;
-        io.stdin.flush().await.map_err(|e| self.io_failure(&e))
+        let deadline = tokio::time::Instant::now() + self.timeout;
+        let write = async {
+            let mut io = self.io.lock().await;
+            io.stdin
+                .write_all(format!("{line}\n").as_bytes())
+                .await
+                .map_err(|e| self.io_failure(&e))?;
+            io.stdin.flush().await.map_err(|e| self.io_failure(&e))
+        };
+        match tokio::time::timeout_at(deadline, write).await {
+            Ok(result) => result,
+            Err(_) => Err(UpstreamFailure::unknown(
+                &self.upstream_id,
+                "MCP_EXEC_TIMEOUT",
+                format!("stdio 上游 {method} 超时"),
+            )),
+        }
     }
 
     pub(super) async fn request(
@@ -151,34 +197,46 @@ impl StdioTransport {
                 format!("请求序列化失败: {e}"),
             )
         })?;
+        // 整段交换共用一个 deadline：锁等待、写管道与逐行读响应都算在超时内。
+        let deadline = tokio::time::Instant::now() + self.timeout;
+        match tokio::time::timeout_at(deadline, self.exchange(id, &line, method)).await {
+            Ok(result) => result,
+            Err(_) => Err(UpstreamFailure::unknown(
+                &self.upstream_id,
+                "MCP_EXEC_TIMEOUT",
+                format!("stdio 上游 {method} 超时"),
+            )),
+        }
+    }
+
+    /// 一次完整的请求/响应交换；调用方已用 `timeout_at` 包住整段。
+    ///
+    /// 读到不匹配 `id` 的行（通知、其他响应）继续读，但不重置超时；单行有字节上限，
+    /// 防止上游一直不发换行时缓冲区无限增长。
+    async fn exchange(&self, id: i64, line: &str, method: &str) -> Result<Value, UpstreamFailure> {
         let mut io = self.io.lock().await;
         io.stdin
             .write_all(format!("{line}\n").as_bytes())
             .await
             .map_err(|e| self.io_failure(&e))?;
         io.stdin.flush().await.map_err(|e| self.io_failure(&e))?;
-        let mut line = String::new();
+        let mut buf = Vec::new();
         loop {
-            line.clear();
-            let read = tokio::time::timeout(self.timeout, io.stdout.read_line(&mut line)).await;
-            let read = match read {
-                Ok(result) => result.map_err(|e| self.io_failure(&e))?,
-                Err(_) => {
-                    return Err(UpstreamFailure::unknown(
-                        &self.upstream_id,
-                        "MCP_EXEC_TIMEOUT",
-                        format!("stdio 上游 {method} 超时"),
-                    ));
-                }
-            };
+            let read = read_line_bounded(&mut io.stdout, &mut buf)
+                .await
+                .map_err(|e| self.io_failure(&e))?;
             if read == 0 {
                 return Err(UpstreamFailure::error(
                     &self.upstream_id,
                     "MCP_UPSTREAM_UNREACHABLE",
                     "stdio 上游已退出（stdout EOF）",
-                ));
+                )
+                .broken());
             }
-            let Ok(envelope) = serde_json::from_str::<Value>(line.trim()) else {
+            let Ok(text) = std::str::from_utf8(&buf) else {
+                continue;
+            };
+            let Ok(envelope) = serde_json::from_str::<Value>(text.trim()) else {
                 continue;
             };
             if envelope.get("id").and_then(Value::as_i64) != Some(id) {
@@ -195,5 +253,6 @@ impl StdioTransport {
             "MCP_UPSTREAM_UNREACHABLE",
             format!("stdio 上游 IO 失败: {error}"),
         )
+        .broken()
     }
 }

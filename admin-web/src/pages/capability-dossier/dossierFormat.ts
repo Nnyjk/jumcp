@@ -1,5 +1,5 @@
 import type { CapabilityVersion } from '../../api/types'
-import type { DossierTab } from '../../viewStack'
+import type { DossierTab } from '../../navigation'
 
 export const MANAGED_TABS: Array<{ key: DossierTab; label: string }> = [
   { key: 'overview', label: '概览' },
