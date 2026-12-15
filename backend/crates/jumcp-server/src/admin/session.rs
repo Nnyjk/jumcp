@@ -7,6 +7,9 @@
 //!   因为 `SameSite=Strict` 只能挡住跨站发起，挡不住同站兄弟子域与老浏览器的缺口；
 //! - 登录失败按 username 计数（内存，单副本前提）：5 次/60s 后 429。按账号而不是按 IP，
 //!   是因为部署常在反向代理后面（所有浏览器看起来同一个 IP），按 IP 会让一个人锁住所有人。
+//! - 登录口的未认证拒绝（跨站 403、畸形 body 400、失败 401、限流 429）**不写审计**：
+//!   登录口免鉴权，逐条落 `policy_decision` 等于给匿名请求一个线性放大审计库写入的通道；
+//!   登录成功与注销仍写 `admin_change`。
 
 use super::*;
 use axum::http::header::{COOKIE, HOST, ORIGIN, REFERER, SET_COOKIE};
@@ -171,13 +174,12 @@ pub(crate) fn cross_site(headers: &HeaderMap) -> bool {
 /// 登录请求体不可用（超限 / 不是 JSON）：400，且**不计入**限流。
 ///
 /// 限流惩罚的是"口令试错"，畸形 body 不是口令尝试；把它算进失败次数等于给攻击者
-/// 一个用错格式把任意账号锁死的开关。
-fn bad_body(state: &AdminState, actor: &Actor, hint: &str) -> Response {
-    ApiError::from_mcp_via_policy(
-        state,
-        actor,
-        McpError::new("MCP_BAD_REQUEST", json!({"field": "body", "hint": hint})),
-    )
+/// 一个用错格式把任意账号锁死的开关。请求尚未认证，因此不写审计。
+fn bad_body(hint: &str) -> Response {
+    ApiError(McpError::new(
+        "MCP_BAD_REQUEST",
+        json!({"field": "body", "hint": hint}),
+    ))
     .into_response()
 }
 
@@ -190,29 +192,24 @@ pub(super) async fn login(
     Extension(limiter): Extension<LoginLimiter>,
     req: Request,
 ) -> Response {
-    let actor = admin_actor("");
     // 跨站登录在解析 body 之前拒绝：浏览器发起的跨站 POST 一定带 Origin，先挡在限流计数之外。
     if cross_site(req.headers()) {
         let e = McpError::new(
             "MCP_FORBIDDEN",
             json!({"hint": "浏览器跨站登录被拒绝：Origin/Referer 的 host 需与 Host 一致"}),
         );
-        return ApiError::from_mcp_via_policy(&state, &actor, e).into_response();
+        return ApiError(e).into_response();
     }
     let body = match axum::body::to_bytes(req.into_body(), MAX_LOGIN_BODY).await {
         Ok(bytes) => bytes,
         Err(_) => {
-            return bad_body(&state, &actor, "登录请求体必须是 JSON，且不超过 8 KiB");
+            return bad_body("登录请求体必须是 JSON，且不超过 8 KiB");
         }
     };
     let parsed = match serde_json::from_slice::<LoginBody>(&body) {
         Ok(parsed) => parsed,
         Err(_) => {
-            return bad_body(
-                &state,
-                &actor,
-                "登录请求体必须是 JSON：{\"username\":\"...\",\"password\":\"...\"}",
-            );
+            return bad_body("登录请求体必须是 JSON：{\"username\":\"...\",\"password\":\"...\"}");
         }
     };
     // 用户名统一小写后计数：大小写变体不该是绕过限流的办法。
@@ -226,24 +223,20 @@ pub(super) async fn login(
                 "max_failures": LOGIN_MAX_FAILURES
             }),
         );
-        return ApiError::from_mcp_via_policy(&state, &actor, e).into_response();
+        return ApiError(e).into_response();
     }
     let failed = |limiter: &LoginLimiter, username: &str| {
         limiter.record_failure(username);
-        ApiError::from_mcp_via_policy(
-            &state,
-            &actor,
-            McpError::with_message(
-                "MCP_UNAUTHORIZED",
-                "用户名或密码错误".to_string(),
-                json!({"hint": "账号不存在、口令错误与账号已停用不做区分"}),
-            ),
-        )
+        ApiError(McpError::with_message(
+            "MCP_UNAUTHORIZED",
+            "用户名或密码错误".to_string(),
+            json!({"hint": "账号不存在、口令错误与账号已停用不做区分"}),
+        ))
         .into_response()
     };
     let user = match state.store.admin_user_by_username(&parsed.username) {
         Ok(user) => user,
-        Err(e) => return ApiError::from_mcp_via_policy(&state, &actor, e).into_response(),
+        Err(e) => return ApiError(e).into_response(),
     };
     // `authenticate` 内含 state 判定：禁用账号即使用对口令也登不进来。
     let Some(user) = user.filter(|user| user.authenticate(&parsed.password)) else {
@@ -253,7 +246,7 @@ pub(super) async fn login(
     let session_id =
         match random_hex(ADMIN_SESSION_ID_BYTES).map_err(|e| McpError::store(e.to_string())) {
             Ok(id) => id,
-            Err(e) => return ApiError::from_mcp_via_policy(&state, &actor, e).into_response(),
+            Err(e) => return ApiError(e).into_response(),
         };
     let session = match state.store.create_admin_session(
         &session_id,
@@ -313,11 +306,12 @@ pub(super) async fn logout(State(state): State<AdminState>, req: Request) -> Res
     let headers = req.headers();
     let has_cookie = cookie_value(headers, SESSION_COOKIE).is_some();
     if has_cookie && csrf_violation(req.method(), headers) {
+        // cookie 值本身未经校验，伪造一个同名 cookie 就能触发这条分支，因此不写审计。
         let e = McpError::new(
             "MCP_FORBIDDEN",
             json!({"hint": "cookie 身份的非 GET 请求必须同源：Origin/Referer 的 host 需与 Host 一致"}),
         );
-        return ApiError::from_mcp_via_policy(&state, &admin_actor(""), e).into_response();
+        return ApiError(e).into_response();
     }
     if let Some(raw) = cookie_value(headers, SESSION_COOKIE) {
         let session = match state.store.admin_session(&raw) {

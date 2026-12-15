@@ -51,6 +51,8 @@
 
 `admin_change` 写入时强制 `object_type`、`object_id`、`action`、`outcome` 四者非空，缺失直接拒绝写入（不会落一条半成品事件）。
 
+registry 写操作（令牌、上游、管理组、暴露矩阵、能力生命周期）在同一事务内先写审计再提交：审计写失败（缺 actor、审计库报错）则整笔回滚并返回 `MCP_AUDIT_ERROR`，业务变更不落库；业务变更失败则不写审计，不留下没有对应变更的记录。幂等空操作（无真实变化）不写审计。
+
 ### 2.3 `changes` 的形态
 
 - 值一律是**真实前后值**：新增字段 `before=null`，删除字段 `after=null`，不做字符串化。
@@ -452,7 +454,8 @@ agent 侧推荐在 `admin_publish_capability` 里一并传 `discoverable` / `cal
 
 - SQLite 单表 `audit_events`，主键 `event_id`；索引 `(tenant, ts)`、`(event_type, ts)`。
 - `capability_versions` 主键 `(capability_id, version)`；`BEFORE UPDATE OF definition_json, definition_hash, capability_id, version` 禁止定义改写，但允许审批元数据（`status`/`submitted_*`/`approved_*`/`approval_id`）在版本行上盖章；`BEFORE DELETE` 全表禁止。
-- 哈希链校验结果通过 `/health` 的 `audit_chain`（`valid`/`tampered`/`error`）暴露；静态审计快照就绪后 `/health` 另带 `static_audit:{generated_at,candidates}`，刷新停摆时这里会停在旧时间。
+- 哈希链校验结果通过 `/health` 的 `audit_chain`（`valid`/`tampered`/`error`）暴露；该判定有 60 秒缓存（`/health` 免鉴权，不能每次探针都全表重算哈希链），需要即时结论时调管理面 `GET /admin/audit/verify`（返回 `audit_chain` 与 `audit_chain_detail`，并刷新缓存）。静态审计快照就绪后 `/health` 另带 `static_audit:{generated_at,candidates}`，刷新停摆时这里会停在旧时间。
+- 未认证请求的拒绝（`/mcp` 缺/无效 token、`/admin/*` 无/无效会话、登录口跨站 403/畸形 body 400/失败 401/限流 429、注销跨站 403）**不写 `policy_decision`**：这些入口免鉴权，逐条落审计等于给匿名请求一个线性放大审计库写入的通道。已认证请求的拒绝仍照常写审计。
 - registry 库新增 `access_tokens`（`CREATE TABLE IF NOT EXISTS` + `ensure_column` 补列，旧库不受影响）：
   `id, name, token_hash(UNIQUE), token_prefix, tenant, role, groups_json, source, caller, enabled, created_at, created_by, expires_at, revoked_at, last_used_at`。
 - 迁移一次到位（`CapabilityStore::open`，幂等）：`DROP COLUMN access_tokens.builtin_tools_json`、`DROP COLUMN mcp_upstreams.group_code`（含 `idx_upstream_group`）；旧 `mcp_upstream_tool_groups` 行转成 `mcp_group_tool_rules(state='include')` 后整表 DROP。
