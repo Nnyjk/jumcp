@@ -35,6 +35,11 @@ impl ApprovalKind {
 impl CapabilityStore {
     pub fn get(&self, id: &str) -> Result<Option<CapabilityRecord>, McpError> {
         let conn = self.conn.lock().map_err(|_| McpError::lock())?;
+        Self::get_on(&conn, id)
+    }
+
+    /// 在调用方已持有的连接/事务上读能力记录（供 `audited_write` 闭包内复用）。
+    fn get_on(conn: &rusqlite::Connection, id: &str) -> Result<Option<CapabilityRecord>, McpError> {
         let mut stmt = conn
             .prepare("SELECT * FROM capabilities WHERE capability_id=?")
             .map_err(|e| McpError::store(e.to_string()))?;
@@ -267,6 +272,16 @@ impl CapabilityStore {
         }
     }
 
+    fn require_on(conn: &rusqlite::Connection, id: &str) -> Result<CapabilityRecord, McpError> {
+        match Self::get_on(conn, id)? {
+            Some(r) => Ok(r),
+            None => Err(McpError::new(
+                "MCP_CAPABILITY_NOT_FOUND",
+                json!({"capability_id": id}),
+            )),
+        }
+    }
+
     /// 状态迁移的 UPDATE 必须带"源状态"条件：读状态与写状态分属两把锁，
     /// 条件不命中说明记录已被并发迁移，按冲突返回而不是覆盖。
     fn expect_transition(
@@ -327,39 +342,36 @@ impl CapabilityStore {
         kind: ApprovalKind,
         approved_origin: crate::audit::AuditOrigin,
     ) -> Result<CapabilityRecord, McpError> {
-        let approved_by = approved_origin.id.as_str();
+        let approved_by = approved_origin.id.clone();
         if approval_id.is_empty() {
             return Err(McpError::new(
                 "MCP_APPROVAL_REQUIRED",
                 json!({"capability_id": id, "missing": ["approval_id"]}),
             ));
         }
-        let record = self.require(id)?;
-        if record.status == "deprecated" {
-            return Err(McpError::new(
-                "MCP_STATE_TRANSITION_INVALID",
-                json!({"capability_id": id, "from": record.status, "to": "published"}),
-            ));
-        }
-        let now = now_iso();
-        {
-            let conn = self.conn.lock().map_err(|_| McpError::lock())?;
-            let changed = conn
+        self.audited_write(|tx| {
+            let record = Self::require_on(tx, id)?;
+            if record.status == "deprecated" {
+                return Err(McpError::new(
+                    "MCP_STATE_TRANSITION_INVALID",
+                    json!({"capability_id": id, "from": record.status, "to": "published"}),
+                ));
+            }
+            let now = now_iso();
+            let changed = tx
                 .execute(
                     "UPDATE capabilities SET status='published', updated_at=? WHERE capability_id=? AND status=?",
                     rusqlite::params![now, id, record.status.as_str()],
                 )
                 .map_err(|e| McpError::store(e.to_string()))?;
-            Self::expect_transition(&conn, id, &record.status, "published", changed)?;
-            conn.execute(
+            Self::expect_transition(tx, id, &record.status, "published", changed)?;
+            tx.execute(
                 "UPDATE capability_versions SET status='published', approved_by=?, approved_at=?, approval_id=? WHERE capability_id=? AND version=?",
                 rusqlite::params![approved_by, now, approval_id, id, record.version],
             )
             .map_err(|e| McpError::store(e.to_string()))?;
-        }
-        let approval = kind.approval(approval_id, submitted_by, approved_by, &now);
-        self.write_admin_audit(
-            AdminChange::new("capability", id, "publish")
+            let approval = kind.approval(approval_id, submitted_by, &approved_by, &now);
+            let change = AdminChange::new("capability", id, "publish")
                 .with_origin(approved_origin)
                 .with_status(Some(&record.status), Some("published"))
                 .with_changes(vec![change(
@@ -372,13 +384,11 @@ impl CapabilityStore {
                 .with_data(json!({
                     "definition_hash_before": record.definition_hash,
                     "definition_hash_after": record.definition_hash
-                })),
-        )?;
-        let rec = self.get(id)?;
-        match rec {
-            Some(r) => Ok(r),
-            None => Err(McpError::store(format!("publish 后记录缺失: {id}"))),
-        }
+                }));
+            let rec = Self::get_on(tx, id)?
+                .ok_or_else(|| McpError::store(format!("publish 后记录缺失: {id}")))?;
+            Ok((rec, Some(change)))
+        })
     }
 
     /// draft → review。`submitted_by` 必须是鉴权派生身份。
@@ -527,7 +537,7 @@ impl CapabilityStore {
         approved_by: impl IntoAuditOrigin,
     ) -> Result<CapabilityRecord, McpError> {
         let approved_origin = approved_by.into_audit_origin();
-        let approved_by = approved_origin.id.as_str();
+        let approved_by = approved_origin.id.clone();
         ensure_mutable(id)?;
         if approval_id.is_empty() {
             return Err(McpError::new(
@@ -535,23 +545,19 @@ impl CapabilityStore {
                 json!({"capability_id": id, "missing": ["approval_id"]}),
             ));
         }
-        let record = self.require(id)?;
-        if record.status == "deprecated" {
-            return Err(McpError::new(
-                "MCP_STATE_TRANSITION_INVALID",
-                json!({"capability_id": id, "from": record.status, "to": "publish_version"}),
-            ));
-        }
-        let dhash = definition_hash(&definition);
-        let changes = definition_changes(&record.definition, &definition);
-        let new_version = record.version + 1;
-        let canon = canonical_json(&definition);
-        let now = now_iso();
-        {
-            let mut conn = self.conn.lock().map_err(|_| McpError::lock())?;
-            let tx = conn
-                .transaction()
-                .map_err(|e| McpError::store(e.to_string()))?;
+        self.audited_write(|tx| {
+            let record = Self::require_on(tx, id)?;
+            if record.status == "deprecated" {
+                return Err(McpError::new(
+                    "MCP_STATE_TRANSITION_INVALID",
+                    json!({"capability_id": id, "from": record.status, "to": "publish_version"}),
+                ));
+            }
+            let dhash = definition_hash(&definition);
+            let changes = definition_changes(&record.definition, &definition);
+            let new_version = record.version + 1;
+            let canon = canonical_json(&definition);
+            let now = now_iso();
             tx.execute("INSERT INTO capability_versions (capability_id, version, definition_json, definition_hash, approval_id, created_at, submitted_by, submitted_at, approved_by, approved_at, status) VALUES (?1,?2,?3,?4,?5,?6,?7,?6,?8,?6,'published')",
                 rusqlite::params![id, new_version, canon, dhash, approval_id, now, submitted_by, approved_by]).map_err(|_| McpError::new("MCP_VERSION_CONFLICT", json!({"capability_id": id, "version": new_version})))?;
             let changed = tx
@@ -560,13 +566,10 @@ impl CapabilityStore {
                     rusqlite::params![new_version, canon, dhash, now, id, record.status.as_str()],
                 )
                 .map_err(|e| McpError::store(e.to_string()))?;
-            Self::expect_transition(&tx, id, &record.status, &record.status, changed)?;
-            tx.commit().map_err(|e| McpError::store(e.to_string()))?;
-        }
-        let approval =
-            crate::audit::external_approval(approval_id, submitted_by, &approved_origin.id, &now);
-        self.write_admin_audit(
-            AdminChange::new("capability", id, "update_definition")
+            Self::expect_transition(tx, id, &record.status, &record.status, changed)?;
+            let approval =
+                crate::audit::external_approval(approval_id, submitted_by, &approved_origin.id, &now);
+            let change = AdminChange::new("capability", id, "update_definition")
                 .with_origin(approved_origin)
                 .with_status(Some(&record.status), Some(&record.status))
                 .with_changes(changes)
@@ -575,13 +578,11 @@ impl CapabilityStore {
                 .with_data(json!({
                     "definition_hash_before": record.definition_hash,
                     "definition_hash_after": dhash
-                })),
-        )?;
-        let rec = self.get(id)?;
-        match rec {
-            Some(r) => Ok(r),
-            None => Err(McpError::store(format!("publish_version 后记录缺失: {id}"))),
-        }
+                }));
+            let rec = Self::get_on(tx, id)?
+                .ok_or_else(|| McpError::store(format!("publish_version 后记录缺失: {id}")))?;
+            Ok((rec, Some(change)))
+        })
     }
 
     /// draft 定义修订：版本 +1、状态保持 draft、追加 `capability_versions`，审批不适用
@@ -598,23 +599,19 @@ impl CapabilityStore {
     ) -> Result<CapabilityRecord, McpError> {
         let origin = actor.into_audit_origin();
         ensure_mutable(id)?;
-        let record = self.require(id)?;
-        if record.status != "draft" {
-            return Err(McpError::new(
-                "MCP_STATE_TRANSITION_INVALID",
-                json!({"capability_id": id, "from": record.status, "to": "draft"}),
-            ));
-        }
-        let dhash = definition_hash(&definition);
-        let changes = definition_changes(&record.definition, &definition);
-        let new_version = record.version + 1;
-        let canon = canonical_json(&definition);
-        let now = now_iso();
-        {
-            let mut conn = self.conn.lock().map_err(|_| McpError::lock())?;
-            let tx = conn
-                .transaction()
-                .map_err(|e| McpError::store(e.to_string()))?;
+        self.audited_write(|tx| {
+            let record = Self::require_on(tx, id)?;
+            if record.status != "draft" {
+                return Err(McpError::new(
+                    "MCP_STATE_TRANSITION_INVALID",
+                    json!({"capability_id": id, "from": record.status, "to": "draft"}),
+                ));
+            }
+            let dhash = definition_hash(&definition);
+            let changes = definition_changes(&record.definition, &definition);
+            let new_version = record.version + 1;
+            let canon = canonical_json(&definition);
+            let now = now_iso();
             tx.execute("INSERT INTO capability_versions (capability_id, version, definition_json, definition_hash, approval_id, created_at, status) VALUES (?1,?2,?3,?4,?5,?6,'draft')",
                 rusqlite::params![id, new_version, canon, dhash, approval_id, now]).map_err(|_| McpError::new("MCP_VERSION_CONFLICT", json!({"capability_id": id, "version": new_version})))?;
             let changed = tx
@@ -623,11 +620,8 @@ impl CapabilityStore {
                     rusqlite::params![new_version, canon, dhash, now, id],
                 )
                 .map_err(|e| McpError::store(e.to_string()))?;
-            Self::expect_transition(&tx, id, "draft", "draft", changed)?;
-            tx.commit().map_err(|e| McpError::store(e.to_string()))?;
-        }
-        self.write_admin_audit(
-            AdminChange::new("capability", id, "update_definition")
+            Self::expect_transition(tx, id, "draft", "draft", changed)?;
+            let change = AdminChange::new("capability", id, "update_definition")
                 .with_origin(origin)
                 .with_status(Some("draft"), Some("draft"))
                 .with_changes(changes)
@@ -635,15 +629,12 @@ impl CapabilityStore {
                 .with_data(json!({
                     "definition_hash_before": record.definition_hash,
                     "definition_hash_after": dhash
-                })),
-        )?;
-        let rec = self.get(id)?;
-        match rec {
-            Some(r) => Ok(r),
-            None => Err(McpError::store(format!(
-                "revise_draft_definition 后记录缺失: {id}"
-            ))),
-        }
+                }));
+            let rec = Self::get_on(tx, id)?.ok_or_else(|| {
+                McpError::store(format!("revise_draft_definition 后记录缺失: {id}"))
+            })?;
+            Ok((rec, Some(change)))
+        })
     }
 
     /// 下架：目标必须存在且尚未下架，successor 必须是注册表里真实存在的能力（且不自指）。
@@ -707,24 +698,23 @@ impl CapabilityStore {
     ) -> Result<CapabilityRecord, McpError> {
         let origin = actor.into_audit_origin();
         ensure_mutable(id)?;
-        let record = self.require(id)?;
-        let mut changes: Vec<Value> = Vec::new();
-        if let Some(d) = discoverable
-            && d != record.discoverable
-        {
-            changes.push(change("discoverable", json!(record.discoverable), json!(d)));
-        }
-        if let Some(c) = callable
-            && c != record.callable
-        {
-            changes.push(change("callable", json!(record.callable), json!(c)));
-        }
-        if changes.is_empty() {
-            return Ok(record);
-        }
-        let now = now_iso();
-        {
-            let conn = self.conn.lock().map_err(|_| McpError::lock())?;
+        self.audited_write(|tx| {
+            let record = Self::require_on(tx, id)?;
+            let mut changes: Vec<Value> = Vec::new();
+            if let Some(d) = discoverable
+                && d != record.discoverable
+            {
+                changes.push(change("discoverable", json!(record.discoverable), json!(d)));
+            }
+            if let Some(c) = callable
+                && c != record.callable
+            {
+                changes.push(change("callable", json!(record.callable), json!(c)));
+            }
+            if changes.is_empty() {
+                return Ok((record, None));
+            }
+            let now = now_iso();
             let mut assigns = Vec::new();
             let mut vals: Vec<i64> = Vec::new();
             if let Some(d) = discoverable
@@ -743,7 +733,7 @@ impl CapabilityStore {
                 "UPDATE capabilities SET {}, updated_at=? WHERE capability_id=?",
                 assigns.join(", ")
             );
-            let mut stmt = conn
+            let mut stmt = tx
                 .prepare(&sql)
                 .map_err(|e| McpError::store(e.to_string()))?;
             let mut bound: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
@@ -758,9 +748,7 @@ impl CapabilityStore {
                 .collect();
             stmt.execute(refs.as_slice())
                 .map_err(|e| McpError::store(e.to_string()))?;
-        }
-        self.write_admin_audit(
-            AdminChange::new("capability", id, "visibility")
+            let change = AdminChange::new("capability", id, "visibility")
                 .with_origin(origin)
                 .with_status(Some(&record.status), Some(&record.status))
                 .with_changes(changes)
@@ -768,13 +756,33 @@ impl CapabilityStore {
                 .with_data(json!({
                     "definition_hash_before": record.definition_hash,
                     "definition_hash_after": record.definition_hash
-                })),
-        )?;
-        let rec = self.get(id)?;
-        match rec {
-            Some(r) => Ok(r),
-            None => Err(McpError::store(format!("set_visibility 后记录缺失: {id}"))),
+                }));
+            let rec = Self::get_on(tx, id)?
+                .ok_or_else(|| McpError::store(format!("set_visibility 后记录缺失: {id}")))?;
+            Ok((rec, Some(change)))
+        })
+    }
+
+    /// 在同一个 registry 事务里完成业务变更与 `admin_change` 审计。
+    ///
+    /// 审计库是独立的 SQLite 文件，无法与 registry 事务真正原子；这里选"变更 → 写审计 →
+    /// 提交"：审计写失败（缺 actor、审计未启用或落库失败）则事务回滚、返回 `MCP_AUDIT_ERROR`，
+    /// 业务变更不落库；业务变更失败则不写审计，不留没有对应变更的幽灵记录。
+    /// `body` 返回 `None` 表示无真实变化（幂等空操作），不写审计。
+    pub(crate) fn audited_write<T>(
+        &self,
+        body: impl FnOnce(&rusqlite::Connection) -> Result<(T, Option<AdminChange>), McpError>,
+    ) -> Result<T, McpError> {
+        let mut conn = self.conn.lock().map_err(|_| McpError::lock())?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| McpError::store(e.to_string()))?;
+        let (value, change) = body(&tx)?;
+        if let Some(change) = change {
+            self.write_admin_audit(change)?;
         }
+        tx.commit().map_err(|e| McpError::store(e.to_string()))?;
+        Ok(value)
     }
 
     pub(crate) fn write_admin_audit(&self, change: AdminChange) -> Result<(), McpError> {

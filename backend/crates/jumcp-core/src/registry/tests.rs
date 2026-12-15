@@ -658,6 +658,21 @@ fn admin_audit_rejects_anonymous_actor() {
 }
 
 #[test]
+fn audited_write_rolls_back_when_audit_rejects() {
+    let audit = std::sync::Arc::new(AuditLog::open(":memory:").unwrap());
+    let s = CapabilityStore::open(":memory:", Some(audit.clone())).unwrap();
+    let e = s
+        .insert_managed_group(&managed("db.read.rollback", 1, 800, &["analyst"]), "")
+        .unwrap_err();
+    assert_eq!(e.code, "MCP_AUDIT_ERROR");
+    assert!(
+        s.managed_group("db.read.rollback").unwrap().is_none(),
+        "审计失败必须回滚业务写入"
+    );
+    assert!(audit.query(None).unwrap().is_empty());
+}
+
+#[test]
 fn definition_changes_flatten_nested_objects() {
     let before = json!({
         "template": {

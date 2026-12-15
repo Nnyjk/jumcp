@@ -216,17 +216,7 @@ impl CapabilityStore {
     /// 某组授予的上游 id（升序）。
     pub fn group_upstreams_of(&self, group: &str) -> Result<Vec<String>, McpError> {
         let conn = self.conn.lock().map_err(|_| McpError::lock())?;
-        let mut stmt = conn
-            .prepare("SELECT upstream_id FROM mcp_group_upstreams WHERE group_code=? ORDER BY upstream_id")
-            .map_err(|e| McpError::store(e.to_string()))?;
-        let mapped = stmt
-            .query_map([group], |r| r.get::<_, String>(0))
-            .map_err(|e| McpError::store(e.to_string()))?;
-        let mut out = Vec::new();
-        for row in mapped {
-            out.push(row.map_err(|e| McpError::store(e.to_string()))?);
-        }
-        Ok(out)
+        group_upstreams_of_on(&conn, group)
     }
 
     /// 某组的全部逐工具规则（按 `upstream_id, tool_name` 升序）。
@@ -259,23 +249,19 @@ impl CapabilityStore {
         actor: impl IntoAuditOrigin,
     ) -> Result<Vec<Value>, McpError> {
         let origin = actor.into_audit_origin();
-        let before: HashSet<String> = self.group_upstreams_of(group)?.into_iter().collect();
-        let mut after: HashSet<String> = before.clone();
-        for (upstream, granted) in grants {
-            if *granted {
-                after.insert(upstream.clone());
-            } else {
-                after.remove(upstream);
+        self.audited_write(|tx| {
+            let before: HashSet<String> = group_upstreams_of_on(tx, group)?.into_iter().collect();
+            let mut after: HashSet<String> = before.clone();
+            for (upstream, granted) in grants {
+                if *granted {
+                    after.insert(upstream.clone());
+                } else {
+                    after.remove(upstream);
+                }
             }
-        }
-        if after == before {
-            return Ok(Vec::new());
-        }
-        {
-            let conn = self.conn.lock().map_err(|_| McpError::lock())?;
-            let tx = conn
-                .unchecked_transaction()
-                .map_err(|e| McpError::store(e.to_string()))?;
+            if after == before {
+                return Ok((Vec::new(), None));
+            }
             let now = now_iso();
             {
                 let mut insert = tx
@@ -309,27 +295,24 @@ impl CapabilityStore {
                         .map_err(|e| McpError::store(e.to_string()))?;
                 }
             }
-            tx.commit().map_err(|e| McpError::store(e.to_string()))?;
-        }
-        let mut changes: Vec<Value> = Vec::new();
-        for upstream in after.difference(&before) {
-            changes.push(
-                json!({"field": "upstream", "upstream": upstream, "before": Value::Null, "after": true}),
-            );
-        }
-        for upstream in before.difference(&after) {
-            changes.push(
-                json!({"field": "upstream", "upstream": upstream, "before": true, "after": Value::Null}),
-            );
-        }
-        changes.sort_by(|a, b| a["upstream"].as_str().cmp(&b["upstream"].as_str()));
-        self.write_admin_audit(
-            AdminChange::new("group", group, "group_upstreams")
+            let mut changes: Vec<Value> = Vec::new();
+            for upstream in after.difference(&before) {
+                changes.push(
+                    json!({"field": "upstream", "upstream": upstream, "before": Value::Null, "after": true}),
+                );
+            }
+            for upstream in before.difference(&after) {
+                changes.push(
+                    json!({"field": "upstream", "upstream": upstream, "before": true, "after": Value::Null}),
+                );
+            }
+            changes.sort_by(|a, b| a["upstream"].as_str().cmp(&b["upstream"].as_str()));
+            let change = AdminChange::new("group", group, "group_upstreams")
                 .with_origin(origin)
                 .with_changes(changes.clone())
-                .with_data(json!({"group": group, "upstream_count": after.len()})),
-        )?;
-        Ok(changes)
+                .with_data(json!({"group": group, "upstream_count": after.len()}));
+            Ok((changes, Some(change)))
+        })
     }
 
     /// 合并式写入第二层：`changes` 里 `Some(state)` 建/改行，`None` 删行（回到继承）。
@@ -343,15 +326,10 @@ impl CapabilityStore {
         actor: impl IntoAuditOrigin,
     ) -> Result<Vec<Value>, McpError> {
         let origin = actor.into_audit_origin();
-        // 读、上限判定与写在同一把连接锁、同一个事务里：上限检查必须看到串行化后的真实行数，
-        // 两个并发 PUT 各自"看到 120 条"再各写 5 条，会让计数越过上限。
-        // 事务提交后立刻释放连接锁（审计走另一条连接），不把审计 I/O 拖进持有期。
-        let (changes, rule_count) = {
-            let conn = self.conn.lock().map_err(|_| McpError::lock())?;
-            let tx = conn
-                .unchecked_transaction()
-                .map_err(|e| McpError::store(e.to_string()))?;
-            let before: HashMap<String, ToolRuleState> = tool_rules_of(&tx, group, upstream_id)?;
+        // 读、上限判定、写、审计在同一把连接锁、同一个事务里：上限检查必须看到串行化后的真实行数，
+        // 两个并发 PUT 各自"看到 120 条"再各写 5 条，会让计数越过上限；审计失败则整体回滚。
+        self.audited_write(|tx| {
+            let before: HashMap<String, ToolRuleState> = tool_rules_of(tx, group, upstream_id)?;
             let mut after = before.clone();
             for (tool, state) in changes {
                 match state {
@@ -372,7 +350,7 @@ impl CapabilityStore {
                 .map(|tool| (tool, before.get(tool), after.get(tool)))
                 .collect();
             if changed.is_empty() {
-                return Ok(Vec::new());
+                return Ok((Vec::new(), None));
             }
             if after.len() > GROUP_TOOL_RULE_MAX {
                 return Err(McpError::validation(format!(
@@ -380,37 +358,34 @@ impl CapabilityStore {
                     after.len()
                 )));
             }
+            let now = now_iso();
             {
-                let now = now_iso();
-                {
-                    let mut upsert = tx
-                        .prepare(
-                            "INSERT INTO mcp_group_tool_rules (group_code, upstream_id, tool_name, state, updated_at) VALUES (?1,?2,?3,?4,?5) ON CONFLICT(group_code, upstream_id, tool_name) DO UPDATE SET state=excluded.state, updated_at=excluded.updated_at",
-                        )
-                        .map_err(|e| McpError::store(e.to_string()))?;
-                    let mut delete = tx
-                        .prepare(
-                            "DELETE FROM mcp_group_tool_rules WHERE group_code=?1 AND upstream_id=?2 AND tool_name=?3",
-                        )
-                        .map_err(|e| McpError::store(e.to_string()))?;
-                    for (tool, _, next) in &changed {
-                        match next {
-                            Some(state) => upsert
-                                .execute(rusqlite::params![
-                                    group,
-                                    upstream_id,
-                                    tool,
-                                    state.as_str(),
-                                    &now
-                                ])
-                                .map_err(|e| McpError::store(e.to_string()))?,
-                            None => delete
-                                .execute(rusqlite::params![group, upstream_id, tool])
-                                .map_err(|e| McpError::store(e.to_string()))?,
-                        };
-                    }
+                let mut upsert = tx
+                    .prepare(
+                        "INSERT INTO mcp_group_tool_rules (group_code, upstream_id, tool_name, state, updated_at) VALUES (?1,?2,?3,?4,?5) ON CONFLICT(group_code, upstream_id, tool_name) DO UPDATE SET state=excluded.state, updated_at=excluded.updated_at",
+                    )
+                    .map_err(|e| McpError::store(e.to_string()))?;
+                let mut delete = tx
+                    .prepare(
+                        "DELETE FROM mcp_group_tool_rules WHERE group_code=?1 AND upstream_id=?2 AND tool_name=?3",
+                    )
+                    .map_err(|e| McpError::store(e.to_string()))?;
+                for (tool, _, next) in &changed {
+                    match next {
+                        Some(state) => upsert
+                            .execute(rusqlite::params![
+                                group,
+                                upstream_id,
+                                tool,
+                                state.as_str(),
+                                &now
+                            ])
+                            .map_err(|e| McpError::store(e.to_string()))?,
+                        None => delete
+                            .execute(rusqlite::params![group, upstream_id, tool])
+                            .map_err(|e| McpError::store(e.to_string()))?,
+                    };
                 }
-                tx.commit().map_err(|e| McpError::store(e.to_string()))?;
             }
             let changes: Vec<Value> = changed
                 .iter()
@@ -423,19 +398,16 @@ impl CapabilityStore {
                     })
                 })
                 .collect();
-            (changes, after.len())
-        };
-        self.write_admin_audit(
-            AdminChange::new("group", group, "group_tool_rules")
+            let change = AdminChange::new("group", group, "group_tool_rules")
                 .with_origin(origin)
                 .with_changes(changes.clone())
                 .with_data(json!({
                     "group": group,
                     "upstream_id": upstream_id,
-                    "rule_count": rule_count
-                })),
-        )?;
-        Ok(changes)
+                    "rule_count": after.len()
+                }));
+            Ok((changes, Some(change)))
+        })
     }
 
     /// 组被暴露矩阵引用的条数（第一层授予数, 第二层规则数）；组删除门禁用。
@@ -460,6 +432,26 @@ impl CapabilityStore {
             .map_err(|e| McpError::store(e.to_string()))?;
         Ok((grants, rules))
     }
+}
+
+/// 某组授予的上游 id（升序）；调用方必须已持有连接锁（`conn` 可以是事务句柄）。
+fn group_upstreams_of_on(
+    conn: &rusqlite::Connection,
+    group: &str,
+) -> Result<Vec<String>, McpError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT upstream_id FROM mcp_group_upstreams WHERE group_code=? ORDER BY upstream_id",
+        )
+        .map_err(|e| McpError::store(e.to_string()))?;
+    let mapped = stmt
+        .query_map([group], |r| r.get::<_, String>(0))
+        .map_err(|e| McpError::store(e.to_string()))?;
+    let mut out = Vec::new();
+    for row in mapped {
+        out.push(row.map_err(|e| McpError::store(e.to_string()))?);
+    }
+    Ok(out)
 }
 
 /// 同组同上游的现有规则；调用方必须已持有连接锁（`conn` 可以是事务句柄）。

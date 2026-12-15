@@ -357,3 +357,27 @@ fn create_without_audit_is_rejected_and_persists_nothing() {
     assert_eq!(e.code, "MCP_AUDIT_ERROR");
     assert_eq!(s.access_token_total().unwrap(), 0);
 }
+
+#[test]
+fn audit_failure_rolls_back_token_reissue() {
+    let audit = std::sync::Arc::new(crate::audit::AuditLog::open(":memory:").unwrap());
+    let s = CapabilityStore::open(":memory:", Some(audit.clone())).unwrap();
+    let issued = s.create_access_token(&new_token("v1"), &actor()).unwrap();
+    let before = audit.query(None).unwrap().len();
+
+    let mut anonymous = actor();
+    anonymous.actor_id.clear();
+    let e = s
+        .reissue_access_token(&issued.record.id, &anonymous)
+        .unwrap_err();
+    assert_eq!(e.code, "MCP_AUDIT_ERROR");
+
+    assert!(
+        s.authenticate_access_token(&issued.token)
+            .unwrap()
+            .is_some(),
+        "审计失败时 token_hash 不得被改写"
+    );
+    assert_eq!(s.access_token_total().unwrap(), 1);
+    assert_eq!(audit.query(None).unwrap().len(), before);
+}
