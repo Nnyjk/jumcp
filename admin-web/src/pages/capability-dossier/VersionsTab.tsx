@@ -1,4 +1,5 @@
 import { useQuery } from '@tanstack/react-query'
+import { Link } from 'react-router-dom'
 import { fetchCapabilityVersions } from '../../api/admin'
 import type { CapabilityVersion } from '../../api/types'
 import { statusText } from '../../audit'
@@ -6,13 +7,12 @@ import { Card } from '../../components/Card'
 import { DefinitionView } from '../../components/DefinitionView'
 import { EmptyState, ErrorState, LoadingState } from '../../components/PageShell'
 import { DASH, formatDateTime } from '../../format'
-import { useAdminView } from '../../viewStack'
+import { paths } from '../../navigation'
 import { hasMissingApprovalMeta } from './dossierFormat'
 import { gsap } from 'gsap'
 import { MOTION_DURATION, MOTION_EASE, useGsapScope } from '../../motion/useGsap'
 
 export function VersionsTab({ id }: { id: string }) {
-  const { openAudit } = useAdminView()
   const query = useQuery({
     queryKey: ['capability-versions', id],
     queryFn: ({ signal }) => fetchCapabilityVersions(id, signal),
@@ -40,13 +40,9 @@ export function VersionsTab({ id }: { id: string }) {
       {hasMissingMeta && (
         <p className="hint">
           该版本缺少审批元数据（批准人/批准时间/审批单号均为空）。
-          <button
-            type="button"
-            className="inline-link"
-            onClick={() => openAudit({ objectId: id })}
-          >
+          <Link className="inline-link" to={paths.audit({ object_id: id })}>
             在审计中查看
-          </button>
+          </Link>
         </p>
       )}
       {query.isPending && <LoadingState rows={5} label="正在加载版本历史" />}

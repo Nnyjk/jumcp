@@ -26,7 +26,7 @@ export function Badge({
 }: {
   tone?: BadgeTone
   dot?: boolean
-  title?: string
+  title?: string | undefined
   children: ReactNode
 }) {
   return (

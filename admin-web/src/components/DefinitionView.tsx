@@ -1,4 +1,5 @@
 import { CodeBlock, JsonBlock } from './JsonBlock'
+import { EntityLink } from './EntityLink'
 import { isRecord } from '../objects'
 import { DASH } from '../format'
 import { inlineJson } from '../json'
@@ -124,6 +125,7 @@ export function DefinitionView({ definition }: { definition: Record<string, unkn
       : undefined)
   const bindOrder = definition.bind_order ?? template?.bind_order
   const dialect = firstString(definition.dialect, template?.dialect)
+  const group = firstString(definition.group, template?.group)
   const variants = definition.variants ?? template?.variants
   const description = firstString(definition.description, template?.description)
 
@@ -136,7 +138,10 @@ export function DefinitionView({ definition }: { definition: Record<string, unkn
           方言：<span className="mono">{dialect ?? DASH}</span>
         </span>
         <span>
-          组：<span className="mono">{firstString(definition.group, template?.group) ?? DASH}</span>
+          组：
+          <span className="mono">
+            {group === undefined ? DASH : <EntityLink kind="group" id={group}>{group}</EntityLink>}
+          </span>
         </span>
         <span>
           绑定顺序：
