@@ -514,9 +514,9 @@ impl CapabilityStore {
                             json!({"field": "name", "min": 1, "max": TOKEN_FIELD_MAX, "len": len}),
                         ));
                     }
-                    name.to_string()
+                    Some(name.to_string())
                 }
-                None => before.name.clone(),
+                None => None,
             };
             let groups = match groups {
                 Some(groups) => {
@@ -526,17 +526,17 @@ impl CapabilityStore {
                             json!({"field": "groups", "hint": "groups 不能为空"}),
                         ));
                     }
-                    groups.to_vec()
+                    Some(groups.to_vec())
                 }
-                None => before.groups.clone(),
+                None => None,
             };
             let expires_at = match expires_at {
-                None => before.expires_at.clone(),
-                Some(None) => String::new(),
+                None => None,
+                Some(None) => Some(String::new()),
                 Some(Some(raw)) => {
                     let raw = raw.trim().to_string();
                     if raw.is_empty() {
-                        String::new()
+                        Some(String::new())
                     } else {
                         let Some(at) = parse_rfc3339(&raw) else {
                             return Err(McpError::new(
@@ -550,37 +550,58 @@ impl CapabilityStore {
                                 json!({"field": "expires_at", "hint": "过期时间必须晚于当前时间", "value": raw}),
                             ));
                         }
-                        raw
+                        Some(raw)
                     }
                 }
             };
+            let after_name = name.as_deref().unwrap_or(&before.name);
+            let after_groups = groups.as_ref().unwrap_or(&before.groups);
+            let after_expires = expires_at.as_deref().unwrap_or(&before.expires_at);
             let before_value = json!({
                 "name": before.name,
                 "groups": before.groups,
                 "expires_at": null_if_empty(&before.expires_at)
             });
             let after_value = json!({
-                "name": name,
-                "groups": groups,
-                "expires_at": null_if_empty(&expires_at)
+                "name": after_name,
+                "groups": after_groups,
+                "expires_at": null_if_empty(after_expires)
             });
             let changes = crate::registry::field_changes(
                 &before_value,
                 &after_value,
                 &["name", "groups", "expires_at"],
             );
-            let encoded = encode_list(&groups)?;
-            let changed = tx
-                .execute(
-                    "UPDATE access_tokens SET name=?1, groups_json=?2, expires_at=?3 WHERE id=?4 AND revoked_at=''",
-                    rusqlite::params![name, encoded, expires_at, id],
-                )
-                .map_err(|e| McpError::store(e.to_string()))?;
-            if changed == 0 {
-                return Err(McpError::new(
-                    "MCP_STATE_TRANSITION_INVALID",
-                    json!({"token_id": id, "hint": "令牌状态已变化，请刷新后重试"}),
-                ));
+            // 只写明确提交的列：并发 PATCH 各改各的字段时，后写者不会把前者的授权改回旧值。
+            let mut assignments: Vec<&str> = Vec::new();
+            let mut values: Vec<rusqlite::types::Value> = Vec::new();
+            if let Some(name) = &name {
+                assignments.push("name=?");
+                values.push(name.clone().into());
+            }
+            if let Some(groups) = &groups {
+                assignments.push("groups_json=?");
+                values.push(encode_list(groups)?.into());
+            }
+            if let Some(expires_at) = &expires_at {
+                assignments.push("expires_at=?");
+                values.push(expires_at.clone().into());
+            }
+            if !assignments.is_empty() {
+                values.push(id.to_string().into());
+                let sql = format!(
+                    "UPDATE access_tokens SET {} WHERE id=? AND revoked_at=''",
+                    assignments.join(", ")
+                );
+                let changed = tx
+                    .execute(&sql, rusqlite::params_from_iter(values))
+                    .map_err(|e| McpError::store(e.to_string()))?;
+                if changed == 0 {
+                    return Err(McpError::new(
+                        "MCP_STATE_TRANSITION_INVALID",
+                        json!({"token_id": id, "hint": "令牌状态已变化，请刷新后重试"}),
+                    ));
+                }
             }
             let updated = Self::access_token_on(tx, id)?
                 .ok_or_else(|| McpError::store("update_access_token 后记录缺失".to_string()))?;
@@ -832,41 +853,50 @@ impl CapabilityStore {
         group_token_count_locked(&conn, name)
     }
 
-    /// 启动引导：`access_tokens` 为空时把 `JUMCP_AGENT_TOKENS` 的静态 token 一次性导入。
+    /// 启动引导：`JUMCP_AGENT_TOKENS` 的静态 token 只在首次启动一次性导入。
     ///
-    /// 导入的是同一明文的 sha256，因此原静态 token 仍可继续使用。组取角色默认组并补上
-    /// 内置 `basic`（常驻元工具所在组）：引导令牌看不到检索/模板执行这两个入口就等于不可用。
+    /// 用 `registry_meta` 标记"已做过导入"而不是看 `access_tokens` 是否为空：
+    /// 管理员删光令牌后重启，不能再把已撤销的静态凭据复活成 bootstrap 记录。
+    /// 已有令牌（比如手工建过）时同样落标记但不导入。导入的是同一明文的 sha256，
+    /// 因此原静态 token 仍可继续使用。组取角色默认组。
     pub fn import_bootstrap_tokens(
         &self,
         principals: &[AgentPrincipal],
         policy: &TenantPolicy,
     ) -> Result<usize, McpError> {
+        if principals.is_empty() {
+            return Ok(0);
+        }
+        const MARKER: &str = "bootstrap_tokens_imported";
+        let mut conn = self.db().lock().map_err(|_| McpError::lock())?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| McpError::store(e.to_string()))?;
+        let marked: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM registry_meta WHERE key=?",
+                [MARKER],
+                |r| r.get(0),
+            )
+            .map_err(|e| McpError::store(e.to_string()))?;
+        if marked > 0 {
+            return Ok(0);
+        }
+        let existing: i64 = tx
+            .query_row("SELECT COUNT(*) FROM access_tokens", [], |r| r.get(0))
+            .map_err(|e| McpError::store(e.to_string()))?;
         let mut imported = 0usize;
-        for principal in principals {
-            let hash = sha256_hex(&principal.token);
-            {
-                let conn = self.db().lock().map_err(|_| McpError::lock())?;
-                let exists: i64 = conn
-                    .query_row(
-                        "SELECT COUNT(*) FROM access_tokens WHERE token_hash=?",
-                        [&hash],
-                        |r| r.get(0),
-                    )
-                    .map_err(|e| McpError::store(e.to_string()))?;
-                if exists > 0 {
-                    continue;
-                }
-            }
-            let groups = policy
-                .role(&principal.role)
-                .map(|def| def.default_groups.clone())
-                .unwrap_or_default();
-            let mut stored = false;
-            {
-                let conn = self.db().lock().map_err(|_| McpError::lock())?;
+        if existing == 0 {
+            for principal in principals {
+                let hash = sha256_hex(&principal.token);
+                let groups = policy
+                    .role(&principal.role)
+                    .map(|def| def.default_groups.clone())
+                    .unwrap_or_default();
+                let mut stored = false;
                 for _ in 0..5 {
                     let id = new_token_id();
-                    let result = conn.execute(
+                    let result = tx.execute(
                         &format!(
                             "INSERT INTO access_tokens ({COLUMNS}) VALUES (?1,?2,?3,?4,'default',?5,?6,'bootstrap',?7,1,?8,'env','','','')"
                         ),
@@ -889,19 +919,24 @@ impl CapabilityStore {
                         Err(rusqlite::Error::SqliteFailure(e, _))
                             if e.code == rusqlite::ErrorCode::ConstraintViolation =>
                         {
-                            // 只可能是 id 碰撞（hash 已在上面排除）→ 换 id 重试。
                             continue;
                         }
                         Err(e) => return Err(McpError::store(e.to_string())),
                     }
                 }
-            }
-            if stored {
-                imported += 1;
-            } else {
-                return Err(McpError::store("引导令牌 ID 生成冲突".to_string()));
+                if stored {
+                    imported += 1;
+                } else {
+                    return Err(McpError::store("引导令牌 ID 生成冲突".to_string()));
+                }
             }
         }
+        tx.execute(
+            "INSERT INTO registry_meta (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            rusqlite::params![MARKER, now_iso()],
+        )
+        .map_err(|e| McpError::store(e.to_string()))?;
+        tx.commit().map_err(|e| McpError::store(e.to_string()))?;
         Ok(imported)
     }
 }

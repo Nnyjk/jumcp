@@ -505,6 +505,64 @@ impl CapabilityStore {
         })
     }
 
+    /// 局部更新上游 env：在事务内读最新行、只应用给定键的增删改，再校验/审计/写回。
+    ///
+    /// 管理面 PATCH 包配置只提交用户明确改动的字段；把整份 env 快照写回会静默覆盖
+    /// 并发请求刚改过的其他键（例如另一人刚轮换的密钥）。
+    pub fn update_upstream_env(
+        &self,
+        id: &str,
+        updates: &std::collections::BTreeMap<String, Option<String>>,
+        secret_envs: &[&str],
+        actor: impl IntoAuditOrigin,
+    ) -> Result<McpUpstream, McpError> {
+        let origin = actor.into_audit_origin();
+        self.audited_write(|tx| {
+            let before = Self::require_upstream_on(tx, id)?;
+            let mut env = before.env.clone();
+            for (key, value) in updates {
+                match value {
+                    Some(value) => {
+                        env.insert(key.clone(), value.clone());
+                    }
+                    None => {
+                        env.remove(key);
+                    }
+                }
+            }
+            let after = McpUpstream {
+                env,
+                updated_at: now_iso(),
+                ..before.clone()
+            };
+            after.validate()?;
+            let changes = upstream_changes(&before, &after, secret_envs);
+            if changes.is_empty() {
+                return Ok((before, None));
+            }
+            let changed = tx
+                .execute(
+                    "UPDATE mcp_upstreams SET env_json=?2, updated_at=?3 WHERE id=?1",
+                    rusqlite::params![
+                        id,
+                        serde_json::to_string(&after.env)
+                            .map_err(|e| McpError::store(e.to_string()))?,
+                        after.updated_at
+                    ],
+                )
+                .map_err(|e| McpError::store(e.to_string()))?;
+            if changed == 0 {
+                return Err(McpError::new("MCP_UPSTREAM_NOT_FOUND", json!({"id": id})));
+            }
+            let saved = Self::require_upstream_on(tx, id)?;
+            let change = AdminChange::new("upstream", &saved.id, "update")
+                .with_origin(origin)
+                .with_changes(changes)
+                .with_data(saved.audit_data());
+            Ok((saved, Some(change)))
+        })
+    }
+
     /// 删除上游：不存在 → 404；组暴露矩阵（两层）在同一事务里级联删除；删除前的一侧配置进审计 changes。
     pub fn delete_upstream(&self, id: &str, actor: impl IntoAuditOrigin) -> Result<(), McpError> {
         let origin = actor.into_audit_origin();

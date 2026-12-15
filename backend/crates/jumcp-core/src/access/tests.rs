@@ -251,6 +251,24 @@ fn bootstrap_imports_only_once_and_tokens_still_work() {
         vec!["admin".to_string()],
         "引导令牌只拿角色的 default_groups，不隐式补 basic"
     );
+
+    // 管理员删光令牌后重启：静态凭据不得被复活。
+    for token in s.list_access_tokens().unwrap() {
+        s.revoke_access_token(&token.id, &actor()).unwrap();
+    }
+    let s2 = s;
+    assert_eq!(
+        s2.import_bootstrap_tokens(principals.principals(), &policy)
+            .unwrap(),
+        0,
+        "已导入过的静态凭据不得再次导入"
+    );
+    assert!(
+        s2.authenticate_access_token("tok_agent_admin_000001")
+            .unwrap()
+            .is_none(),
+        "撤销后的引导令牌仍不可用"
+    );
 }
 
 #[test]
