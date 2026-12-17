@@ -318,10 +318,18 @@ impl McpServer {
                 };
                 self.finish_admin_call(id, name, &args, result, actor)
             }
-            _ => self
-                .tool_upstream(id, name, &args, scope, actor)
-                .await
-                .unwrap_or_else(|| rpc_error(id, -32602, "Unknown tool", json!({"tool": name}))),
+            _ => {
+                // 模板 id 使用点号命名空间，上游暴露名会把点号归一成 `-`；因此点号工具名
+                // 只可能是模板直接调用。直接调用与 db_run_template 共用同一执行臂，
+                // 版本钉住、参数校验、结果缓存与 template_run 审计不会出现第二套口径。
+                if name.contains('.') && self.service.templates.is_some() {
+                    let direct = json!({"template_id": name, "params": args});
+                    return self.tool_db_run_template(id, &direct, scope, actor).await;
+                }
+                self.tool_upstream(id, name, &args, scope, actor)
+                    .await
+                    .unwrap_or_else(|| rpc_error(id, -32602, "Unknown tool", json!({"tool": name})))
+            }
         }
     }
 }
