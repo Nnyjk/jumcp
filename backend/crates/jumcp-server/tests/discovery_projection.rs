@@ -7,7 +7,7 @@ use jumcp_core::config::{GroupDef, RoleDef, Settings, TenantPolicy};
 use jumcp_core::entry::EffectiveScope;
 use jumcp_core::registry::CapabilityStore;
 use jumcp_core::template::TemplateRegistry;
-use jumcp_server::mcp::McpServer;
+use jumcp_server::mcp::{McpServer, READONLY_ANNOTATIONS};
 use jumcp_server::service::{RESIDENT_TOOL_NAMES, Service};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -281,8 +281,56 @@ async fn published_template_becomes_visible_without_restart() {
     );
 }
 
+/// 发布且开放可调用的模板直接进入 `tools/list`，agent 不需要再走
+/// search → describe → db_run_template；不可调用或不可发现时不得直接列出。
+#[tokio::test]
+async fn published_callable_template_is_exposed_as_direct_tool() {
+    let h = harness();
+    let id = "order.daily_summary";
+    h.registry.register(&template_value()).expect("register");
+    h.registry.submit_for_review(id, "alice").expect("submit");
+    h.registry.publish(id, "ap-pub", "bob").expect("publish");
+    assert!(
+        !tool_names(&h.server).await.contains(&id.to_string()),
+        "draft/published 但未开放可见性的模板不得直接列出"
+    );
+
+    publish_through_admin_surface(&h, id, true);
+    let listed = h
+        .server
+        .handle(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}))
+        .await;
+    assert_eq!(listed["result"]["flattened"], json!(true));
+    let tool = listed["result"]["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .find(|t| t["name"] == json!(id))
+        .cloned()
+        .expect("已发布可调用模板必须直接出现在 tools/list");
+    assert_eq!(tool["description"], json!("按日汇总订单"));
+    assert_eq!(
+        tool["inputSchema"]["properties"]["start_date"]["type"],
+        json!("string"),
+        "直接工具的 schema 必须与模板参数同源"
+    );
+    assert_eq!(
+        tool["annotations"],
+        serde_json::from_str::<Value>(READONLY_ANNOTATIONS).expect("annotations")
+    );
+
+    // 关闭可调用但保持可发现：不再作为直接工具列出，避免列出后调用必失败。
+    h.registry
+        .set_visibility(id, None, Some(false), "alice")
+        .expect("callable off");
+    assert!(
+        !tool_names(&h.server).await.contains(&id.to_string()),
+        "callable=false 的模板不得直接列出"
+    );
+}
+
 /// `published ∧ discoverable=false ∧ callable=true` 是合法的系统直调状态——
-/// 不可见不等于不可调用。MCP 面没有模板直调通道，这里锁 store 的状态语义与发现面投影。
+/// 不可见不等于不可调用；隐藏模板不进入 tools/list，但按模板名直接调用仍走 callable 判定。
 #[tokio::test]
 async fn hidden_but_callable_template_stays_invisible_but_callable() {
     let h = harness();
