@@ -48,6 +48,16 @@
 内置工具里**只有**这一条会碰数据库，也是"从审计提取高频查询 → 注册成模板 → agent 调用"
 闭环的执行端。agent 不能自由拼 SQL，只能调注册期已过 sqlguard 的固定查询路径。
 
+已发布且 `discoverable ∧ callable` 的模板在平铺阈值内会**直接作为工具出现在 `tools/list`**：
+工具名就是 `template_id`，`inputSchema` 来自模板参数（与 `describe_capability` 同源），
+`tools/call` 直接以模板参数作为 `arguments`，不需要先 `search_capabilities` /
+`describe_capability`，也不需要再调 `db_run_template`。直接调用与 `db_run_template`
+共用同一执行臂、版本钉住、结果缓存与 `template_run` 审计。`discoverable=false` 的模板
+不出现在 `tools/list`，但 `callable=true` 时仍可按模板名直接调用；`callable=false` 时
+既不可直接调用也不会作为直接工具列出。可见能力数（`kind=tool` + 可调用模板）超过
+`flatten_threshold` 时回退到收缩形态，仍用 `search_capabilities` / `describe_capability` /
+`db_run_template` 发现和执行。
+
 路由器自己不持有数据库连接：模板在定义里用 `target` 声明由**哪个已接入的上游 MCP 工具**代劳，
 执行时只是"渲染 → 经该上游工具调用"。
 

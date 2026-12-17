@@ -228,12 +228,16 @@ async fn call_tool(app: &Router, token: &str, arguments: Value) -> Value {
             "jsonrpc": "2.0",
             "id": 1,
             "method": "tools/call",
-            "params": {"name": "db_run_template", "arguments": arguments}
+            "params": {"name": name, "arguments": arguments}
         })),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "MCP 入口应回 200: {body}");
     body
+}
+
+async fn call_tool(app: &Router, token: &str, arguments: Value) -> Value {
+    call_named_tool(app, token, "db_run_template", arguments).await
 }
 
 fn template_runs(audit: &AuditLog) -> Vec<Value> {
