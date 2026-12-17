@@ -217,7 +217,7 @@ async fn issue_token(app: &Router, groups: Vec<&str>, caller: &str) -> String {
     body["token"].as_str().expect("token").to_string()
 }
 
-async fn call_tool(app: &Router, token: &str, arguments: Value) -> Value {
+async fn call_named_tool(app: &Router, token: &str, name: &str, arguments: Value) -> Value {
     let (status, body) = send(
         app,
         "POST",
@@ -228,12 +228,16 @@ async fn call_tool(app: &Router, token: &str, arguments: Value) -> Value {
             "jsonrpc": "2.0",
             "id": 1,
             "method": "tools/call",
-            "params": {"name": "db_run_template", "arguments": arguments}
+            "params": {"name": name, "arguments": arguments}
         })),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "MCP 入口应回 200: {body}");
     body
+}
+
+async fn call_tool(app: &Router, token: &str, arguments: Value) -> Value {
+    call_named_tool(app, token, "db_run_template", arguments).await
 }
 
 fn template_runs(audit: &AuditLog) -> Vec<Value> {
@@ -353,6 +357,56 @@ async fn published_template_runs_through_upstream_and_lands_in_audit() {
     assert_eq!(item["kind"], json!("template"));
     assert_eq!(item["calls"], json!(1));
     assert_eq!(item["cache_hits"], json!(0));
+}
+
+#[tokio::test]
+async fn published_template_is_directly_callable_as_tool() {
+    let h = fixture(60).await;
+    let token = issue_token(&h.app, vec!["db.read.core"], "agent-direct").await;
+
+    // 已发布模板直接出现在 tools/list，而不是只藏在元工具后面。
+    let (status, listed) = send(
+        &h.app,
+        "POST",
+        "/mcp",
+        Some(&token),
+        &[],
+        Some(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    let direct = listed["result"]["tools"]
+        .as_array()
+        .and_then(|tools| tools.iter().find(|t| t["name"] == json!(TEMPLATE_ID)))
+        .cloned()
+        .expect("模板必须以直接工具出现");
+    assert_eq!(
+        direct["inputSchema"]["properties"]["day"]["type"],
+        json!("string")
+    );
+
+    // 直接按工具名调用，参数不再包一层 params。
+    let resp = call_named_tool(&h.app, &token, TEMPLATE_ID, json!({"day": "2026-11-18"})).await;
+    assert_ne!(resp["result"]["isError"], json!(true), "{resp}");
+    let structured = &resp["result"]["structuredContent"];
+    assert_eq!(
+        structured["content"]["rows"][0][1],
+        json!(3),
+        "{structured}"
+    );
+    assert_eq!(structured["cache"], json!("miss"), "{structured}");
+    assert_eq!(upstream_args(&h).len(), 1);
+
+    let runs = template_runs(&h.audit);
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0]["object_type"], json!("template"));
+    assert_eq!(runs[0]["object_id"], json!(TEMPLATE_ID));
+    assert_eq!(runs[0]["outcome"], json!("ok"));
+    assert_eq!(
+        runs[0]["data"]["bound_params"],
+        json!({"day": "2026-11-18"})
+    );
+    assert_eq!(runs[0]["data"]["executed_script"], json!(RENDERED_SQL));
 }
 
 #[tokio::test]

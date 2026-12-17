@@ -238,13 +238,14 @@ impl McpServer {
         Ok(())
     }
 
-    /// 目录视图（静态客户端路径）：可见 kind=tool 能力数 ≤ 阈值时平铺，否则退回收缩形态。
+    /// 目录视图（静态客户端路径）：可见 kind=tool 与可调用模板数 ≤ 阈值时平铺，否则退回收缩形态。
     ///
     /// 可见集来自 `Service::visible_capabilities_with_upstreams`，因此注册表发布/改可见性/
     /// 插入上游后下一个 `tools/list` 立刻反映（无进程内目录缓存）。
     ///
     /// 上游工具**始终**列出（router 的主能力，不能被平铺阈值藏掉），平铺阈值只作用于
-    /// 注册表/内存目录里的 managed 工具。
+    /// 注册表/内存目录里的 managed 工具与模板。模板只有在 `discoverable ∧ callable` 同时
+    /// 成立时才作为直接工具列出；只可发现不可调用的模板不进入调用清单。
     async fn catalog_view(&self, scope: &EffectiveScope) -> Result<CatalogView, McpError> {
         let threshold = self.service.settings.flatten_threshold;
         let visible = self
@@ -260,7 +261,7 @@ impl McpServer {
         let mut visible_tools: Vec<&Capability> = visible
             .iter()
             .filter(|c| {
-                c.kind == "tool"
+                (c.kind == "tool" || (c.kind == "template" && c.callable))
                     && c.source != crate::catalog::SOURCE_UPSTREAM
                     && !resident(c.id.as_str())
             })
@@ -372,7 +373,7 @@ impl McpServer {
     }
 }
 
-/// 目录形态：flat 时包含会话可见的 kind=tool 能力定义，collapsed 时只含元工具 + 分发器。
+/// 目录形态：flat 时包含会话可见的 kind=tool 能力与可调用模板定义，collapsed 时只含元工具 + 分发器。
 pub(super) struct CatalogView {
     pub(super) tools: Vec<Value>,
     pub(super) flattened: bool,
