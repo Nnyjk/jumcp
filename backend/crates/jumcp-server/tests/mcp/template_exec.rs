@@ -364,7 +364,9 @@ async fn published_template_is_directly_callable_as_tool() {
     let h = fixture(60).await;
     let token = issue_token(&h.app, vec!["db.read.core"], "agent-direct").await;
 
-    // 已发布模板直接出现在 tools/list，而不是只藏在元工具后面。
+    // 已发布模板直接出现在 tools/list，工具名把点号归一为 `-`（模型接口只允许
+    // `[a-zA-Z0-9_-]`），而不是只藏在元工具后面。
+    let exposed = "order-by_day";
     let (status, listed) = send(
         &h.app,
         "POST",
@@ -377,7 +379,7 @@ async fn published_template_is_directly_callable_as_tool() {
     assert_eq!(status, StatusCode::OK, "{listed}");
     let direct = listed["result"]["tools"]
         .as_array()
-        .and_then(|tools| tools.iter().find(|t| t["name"] == json!(TEMPLATE_ID)))
+        .and_then(|tools| tools.iter().find(|t| t["name"] == json!(exposed)))
         .cloned()
         .expect("模板必须以直接工具出现");
     assert_eq!(
@@ -385,8 +387,8 @@ async fn published_template_is_directly_callable_as_tool() {
         json!("string")
     );
 
-    // 直接按工具名调用，参数不再包一层 params。
-    let resp = call_named_tool(&h.app, &token, TEMPLATE_ID, json!({"day": "2026-11-18"})).await;
+    // 直接按暴露名调用，参数不再包一层 params。
+    let resp = call_named_tool(&h.app, &token, exposed, json!({"day": "2026-11-18"})).await;
     assert_ne!(resp["result"]["isError"], json!(true), "{resp}");
     let structured = &resp["result"]["structuredContent"];
     assert_eq!(

@@ -49,7 +49,8 @@
 闭环的执行端。agent 不能自由拼 SQL，只能调注册期已过 sqlguard 的固定查询路径。
 
 已发布且 `discoverable ∧ callable` 的模板在平铺阈值内会**直接作为工具出现在 `tools/list`**：
-工具名就是 `template_id`，`inputSchema` 来自模板参数（与 `describe_capability` 同源），
+工具名是 `template_id` 的点号归一化形式（`.` → `-`，如 `env_air.site_aqi_daily` 暴露为
+`env_air-site_aqi_daily`；模型接口要求函数名只含 `[a-zA-Z0-9_-]`），`inputSchema` 来自模板参数（与 `describe_capability` 同源），
 `tools/call` 直接以模板参数作为 `arguments`，不需要先 `search_capabilities` /
 `describe_capability`，也不需要再调 `db_run_template`。直接调用与 `db_run_template`
 共用同一执行臂、版本钉住、结果缓存与 `template_run` 审计。`discoverable=false` 的模板

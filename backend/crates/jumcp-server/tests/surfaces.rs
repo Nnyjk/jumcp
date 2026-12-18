@@ -120,6 +120,12 @@ async fn mcp_surface_hides_admin_namespace_and_static_site() {
     // /mcp 存在：口味由 JSON-RPC 错误决定，不是路由 404。
     let (status, _) = request(&s.mcp, "POST", "/mcp", None).await;
     assert_ne!(status, StatusCode::NOT_FOUND, "/mcp 必须挂在 MCP 面");
+    let (status, _) = request(&s.mcp, "POST", "/mcp/", None).await;
+    assert_ne!(
+        status,
+        StatusCode::NOT_FOUND,
+        "/mcp/ 与 /mcp 等价，尾斜杠不得回 404"
+    );
 
     // 内置端点回环口在 MCP 面（token 由 UpstreamManager 注入，裸访问只应被拒，不能 404）。
     let (status, _) = request(&s.mcp, "POST", "/internal/mcp/pkg/up", None).await;
