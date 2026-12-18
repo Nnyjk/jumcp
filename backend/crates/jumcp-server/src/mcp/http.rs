@@ -21,6 +21,9 @@ use std::sync::Arc;
 pub fn http_router(server: Arc<McpServer>) -> Router {
     Router::new()
         .route("/mcp", post(post_mcp))
+        // 部分 MCP 客户端会把服务地址规范成带尾斜杠的 `/mcp/`；axum 把两者当不同路径，
+        // 不显式挂载会回 404，mcp-go 客户端再把它报成“session terminated (404)”。
+        .route("/mcp/", post(post_mcp))
         .with_state(server)
 }
 

@@ -183,6 +183,13 @@ pub fn admin_tool_definitions() -> Vec<Value> {
     ]
 }
 
+/// 模板直接工具的暴露名：模板 id 是点号命名空间（如 `env_air.site_aqi_daily`），
+/// 模型接口要求函数名只含 `[a-zA-Z0-9_-]`，把点号归一为 `-`。模板 id 分段只允许
+/// 小写字母、数字与下划线，`-` 不会出现在原始 id 中，因此该映射可逆。
+pub(crate) fn template_tool_name(template_id: &str) -> String {
+    template_id.replace('.', "-")
+}
+
 /// 平铺用的工具定义：与 `describe_capability` 完全同源（同一个 params_schema / one_line），
 /// 不允许两套拼装逻辑，否则同一能力会出现两个 schema。
 ///
@@ -196,8 +203,13 @@ fn flattened_tool(cap: &Capability) -> Value {
     } else {
         destructive_annotations()
     };
+    let name = if cap.kind == "template" {
+        template_tool_name(&cap.id)
+    } else {
+        cap.id.clone()
+    };
     let mut tool = json!({
-        "name": cap.id,
+        "name": name,
         "description": cap.one_line,
         "inputSchema": cap.params_schema,
         "annotations": cap.annotations.clone().unwrap_or_else(|| fallback.clone()),

@@ -4,10 +4,33 @@
 //! 固定查询路径。可见性只决定"谁能看见"，调用面判定是 `published ∧ callable ∧ group ∈ scope`。
 
 use super::*;
+use crate::mcp::template_tool_name;
 use crate::service::session_key;
 use jumcp_core::budget::OverflowPolicy;
 
 impl McpServer {
+    /// 直接工具名 → 模板 id。
+    ///
+    /// 点号原始 id 保留兼容直调；`tools/list` 暴露的归一化名（点号→`-`）只在可调用模板
+    /// 集合里反查，保证命中结果与 `tool_db_run_template` 的调用面判定同源。
+    pub(super) fn resolve_direct_template(
+        &self,
+        scope: &EffectiveScope,
+        name: &str,
+    ) -> Result<Option<String>, McpError> {
+        if self.service.templates.is_none() {
+            return Ok(None);
+        }
+        if name.contains('.') {
+            return Ok(Some(name.to_string()));
+        }
+        let callable = self.service.callable_capabilities(scope)?;
+        Ok(callable
+            .iter()
+            .find(|c| c.kind == "template" && template_tool_name(&c.id) == name)
+            .map(|c| c.id.clone()))
+    }
+
     /// 模板执行：一次调用最多执行一条注册期校验过的固定 SQL。
     pub(super) async fn tool_db_run_template(
         &self,
