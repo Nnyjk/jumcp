@@ -56,8 +56,8 @@
 共用同一执行臂、版本钉住、结果缓存与 `template_run` 审计。`discoverable=false` 的模板
 不出现在 `tools/list`，但 `callable=true` 时仍可按模板名直接调用；`callable=false` 时
 既不可直接调用也不会作为直接工具列出。可见能力数（`kind=tool` + 可调用模板）超过
-`flatten_threshold` 时回退到收缩形态，仍用 `search_capabilities` / `describe_capability` /
-`db_run_template` 发现和执行。
+`flatten_threshold`，或平铺后超过常驻预算时，回退到收缩形态（只保留内置常驻工具与上游工具），
+仍用 `search_capabilities` / `describe_capability` / `db_run_template` 发现和执行。
 
 路由器自己不持有数据库连接：模板在定义里用 `target` 声明由**哪个已接入的上游 MCP 工具**代劳，
 执行时只是"渲染 → 经该上游工具调用"。
@@ -363,7 +363,9 @@ JSON-RPC 响应）。`initialize` 响应头里的 `Mcp-Session-Id` 会被记住�
   前缀回退同样受工具级组门约束，未命中返回 `-32602`，不能借旧缓存绕过组门。
   内置工具门禁的审计 `detail.surface="mcp/builtin-groups"`。
 - 上游工具**始终**出现在 `tools/list`（不受平铺阈值影响），并计入常驻预算；上游工具全部
-  视为常驻项，`truncate` 溢出时保留它们、只裁 managed 平铺项。
+  视为常驻项。常驻项（内置工具 + 上游工具 + 组索引）先过预算：自身超限时按溢出策略处理
+  （`fail` 报错 / `truncate` 收缩）；常驻项装得下而平铺项超预算时，`fail` 与 `truncate`
+  都回退收缩形态、只裁平铺项，避免模板或托管工具把上游基础工具挤出调用清单。
 - 上游没有"只读声明"：`enabled` 与组暴露矩阵是唯一的准入条件；SQL/文件/接口前置
   拦截仍按入参形状生效，但不承诺识别上游内部语义（见 `docs/preflight.md` 的边界说明）。
 - `search_capabilities` / `describe_capability` / `list_groups` / `tools/list` 都包含组内暴露的上游工具；
