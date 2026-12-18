@@ -488,6 +488,82 @@ async fn naming_conflicts_are_rejected_instead_of_renamed() {
 }
 
 #[tokio::test]
+async fn flattened_templates_over_budget_keep_upstream_tools_available() {
+    let h = harness();
+    let (url, _fake) = spawn_fake(false).await;
+    assert_eq!(
+        create_upstream(&h, upstream_body("analytics", &url))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    // 平铺阈值 40 内塞满可调用模板：常驻 + 平铺会超过 2000 token 常驻预算。
+    for i in 0..35 {
+        let id = format!("order.tpl_{i:02}");
+        h.store
+            .register(
+                &id,
+                "template",
+                DEFAULT_GROUP,
+                "read",
+                json!({
+                    "description": format!("模板 {i}"),
+                    "params": [{"name":"day","type":"string","required":true}],
+                    "target": {"upstream":"analytics","tool":"echo"}
+                }),
+            )
+            .expect("register");
+        h.store.submit_for_review(&id, "alice").expect("submit");
+        h.store
+            .promote_to_published(&id, "ap", "bob")
+            .expect("publish");
+        h.store
+            .set_visibility(&id, Some(true), Some(true), "alice")
+            .expect("visibility");
+    }
+    let token = issue_token(
+        &h,
+        "agent-template-budget",
+        "analyst",
+        &["admin", "db.read.analytics"],
+    )
+    .await;
+
+    // 平铺项超预算必须回退收缩形态，而不是让整个 tools/list 报错。
+    let listed = mcp(&h.app, &token, "tools/list", json!({})).await;
+    assert_eq!(listed["result"]["flattened"], json!(false), "{listed}");
+    assert_eq!(listed["result"]["truncated"], json!(true), "{listed}");
+    let names = tool_names(&h.app, &token).await;
+    assert!(
+        names.contains(&"analytics__echo".to_string()),
+        "上游基础工具不能被平铺模板挤出: {names:?}"
+    );
+    assert!(
+        names.contains(&"search_capabilities".to_string()),
+        "常驻元工具必须仍在: {names:?}"
+    );
+    assert!(
+        names.contains(&"admin_audit_queries".to_string()),
+        "维护通道工具不能被平铺模板挤出: {names:?}"
+    );
+    assert!(
+        !names.iter().any(|n| n.starts_with("order-tpl_")),
+        "超预算的平铺模板应被裁掉: {names:?}"
+    );
+
+    // 初始调用链路仍可用：基础工具可调并落 tool_call 审计。
+    let called = call_tool(&h.app, &token, "analytics__echo", json!({"msg":"hi"})).await;
+    assert_eq!(called["result"]["isError"], json!(false), "{called}");
+    let calls = h
+        .audit
+        .query(Some(
+            &json!({"event_type": "tool_call", "object_id": "analytics__echo"}),
+        ))
+        .expect("audit query");
+    assert!(!calls.is_empty(), "基础工具调用必须形成审计记录");
+}
+
+#[tokio::test]
 async fn concurrent_first_fetch_never_exposes_duplicate_names() {
     let h = harness();
     // 两台上游在第一次并行拉取时会撞名（`a`+`_b` 与 `a_`+`b` → `a___b`）。
