@@ -287,11 +287,12 @@ async fn published_template_becomes_visible_without_restart() {
 async fn published_callable_template_is_exposed_as_direct_tool() {
     let h = harness();
     let id = "order.daily_summary";
+    let exposed = "order-daily_summary";
     h.registry.register(&template_value()).expect("register");
     h.registry.submit_for_review(id, "alice").expect("submit");
     h.registry.publish(id, "ap-pub", "bob").expect("publish");
     assert!(
-        !tool_names(&h.server).await.contains(&id.to_string()),
+        !tool_names(&h.server).await.contains(&exposed.to_string()),
         "draft/published 但未开放可见性的模板不得直接列出"
     );
 
@@ -305,7 +306,7 @@ async fn published_callable_template_is_exposed_as_direct_tool() {
         .as_array()
         .expect("tools")
         .iter()
-        .find(|t| t["name"] == json!(id))
+        .find(|t| t["name"] == json!(exposed))
         .cloned()
         .expect("已发布可调用模板必须直接出现在 tools/list");
     assert_eq!(tool["description"], json!("按日汇总订单"));
@@ -324,7 +325,7 @@ async fn published_callable_template_is_exposed_as_direct_tool() {
         .set_visibility(id, None, Some(false), "alice")
         .expect("callable off");
     assert!(
-        !tool_names(&h.server).await.contains(&id.to_string()),
+        !tool_names(&h.server).await.contains(&exposed.to_string()),
         "callable=false 的模板不得直接列出"
     );
 }
