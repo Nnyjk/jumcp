@@ -33,107 +33,126 @@ impl McpServer {
         };
         // catalog_view 已按可见集拼好常驻 + 上游 + 平铺定义，无需二次过滤（二次过滤会再查一遍 store）。
         let kept = &view.tools;
+        // 常驻项（内置 + 上游）与平铺项分开计量：常驻项是"初始调用 → 审计 → 提取模板"
+        // 链路的入口，不能被可选的平铺项挤出；平铺项装不下时回退收缩形态。
+        let resident_only: Vec<Value> = kept.iter().filter(|t| is_resident(t)).cloned().collect();
+        let dropped: Vec<String> = kept
+            .iter()
+            .filter(|t| !is_resident(t))
+            .filter_map(|t| t.get("group").and_then(|g| g.as_str()).map(String::from))
+            .collect();
         // 组索引本身也计入常驻预算。
         let index_tokens = estimate_tokens(&json!(view.groups));
-        let resident = self.service.resident_tokens(kept) + index_tokens;
-        match self.service.check_resident(resident, scope.budget) {
-            Ok(result) if result.detail.get("truncated").is_some() => {
-                // truncate（显式开启）：只保留常驻工具，丢弃的能力组必须回显。
-                let resident_only: Vec<Value> =
-                    kept.iter().filter(|t| is_resident(t)).cloned().collect();
-                let dropped: Vec<String> = kept
-                    .iter()
-                    .filter(|t| !is_resident(t))
-                    .filter_map(|t| t.get("group").and_then(|g| g.as_str()).map(String::from))
-                    .collect();
-                let spent = self.service.resident_tokens(&resident_only) + index_tokens;
-                if let Err(e) = self.service.audit_event(
-                    "tools_list_served",
-                    audit_data(
-                        audit_base("catalog", "tools", "list_tools", "summary"),
-                        json!({
-                            "tools": names(&resident_only),
-                            "resident_tokens": spent,
-                            "truncated": true,
-                            "dropped_groups": dropped,
-                            "flattened": view.flattened
-                        }),
-                    ),
-                    actor,
-                ) {
-                    return err_tool(id, &e);
-                }
-                ok(
-                    id,
-                    json!({
-                        "tools": resident_only,
-                        "groups": view.groups,
-                        "truncated": true,
-                        "dropped_groups": dropped,
-                        "budget_spent": spent,
-                        "token_estimate": spent,
-                        "flattened": false
-                    }),
-                )
+        let base = self.service.resident_tokens(&resident_only) + index_tokens;
+        let full = self.service.resident_tokens(kept) + index_tokens;
+        // 常驻项自己就超预算：按溢出策略处理（fail 报错 / truncate 回退收缩）。
+        if let Err(mut e) = self.service.check_resident(base, scope.budget) {
+            // 平铺是主动选择，超预算时必须告诉调用方"关掉平铺"而不是只报预算不足。
+            if view.flattened
+                && let Some(obj) = e.data.as_object_mut()
+            {
+                obj.insert("flattened_count".into(), json!(view.flattened_count));
+                obj.insert(
+                    "flatten_threshold".into(),
+                    json!(self.service.settings.flatten_threshold),
+                );
+                obj.insert(
+                    "suggestions".into(),
+                    json!([
+                        "设置 JUMCP_MCP_FLATTEN_THRESHOLD=0 关闭平铺，改用 search_capabilities 按需发现",
+                        "缩小 X-MCP-Tool-Groups 以减少可见能力数"
+                    ]),
+                );
             }
-            Ok(_) => {
-                if let Err(e) = self.service.audit_event(
-                    "tools_list_served",
-                    audit_data(
-                        audit_base("catalog", "tools", "list_tools", "ok"),
-                        json!({
-                            "tools": names(kept),
-                            "resident_tokens": resident,
-                            "flattened": view.flattened,
-                            "flattened_count": view.flattened_count
-                        }),
-                    ),
-                    actor,
-                ) {
-                    return err_tool(id, &e);
-                }
-                ok(
-                    id,
-                    json!({
-                        "tools": kept,
-                        "groups": view.groups,
-                        "token_estimate": resident,
-                        "truncated": false,
-                        "flattened": view.flattened,
-                        "flattened_count": view.flattened_count
-                    }),
-                )
-            }
-            Err(mut e) => {
-                // 平铺是主动选择，超预算时必须告诉调用方"关掉平铺"而不是只报预算不足。
-                if view.flattened
-                    && let Some(obj) = e.data.as_object_mut()
-                {
-                    obj.insert("flattened_count".into(), json!(view.flattened_count));
-                    obj.insert(
-                        "flatten_threshold".into(),
-                        json!(self.service.settings.flatten_threshold),
-                    );
-                    obj.insert(
-                        "suggestions".into(),
-                        json!([
-                            "设置 JUMCP_MCP_FLATTEN_THRESHOLD=0 关闭平铺，改用 search_capabilities 按需发现",
-                            "缩小 X-MCP-Tool-Groups 以减少可见能力数"
-                        ]),
-                    );
-                }
-                self.reject(
-                    id,
-                    actor,
-                    &e,
-                    json!({
-                        "tool": "tools/list",
-                        "resident_tokens": resident,
-                        "flattened": view.flattened
-                    }),
-                )
-            }
+            return self.reject(
+                id,
+                actor,
+                &e,
+                json!({
+                    "tool": "tools/list",
+                    "resident_tokens": base,
+                    "flattened": view.flattened
+                }),
+            );
         }
+        // 常驻项装得下；平铺项超预算（fail 或 truncate）一律回退收缩形态，
+        // 不能因为模板/托管工具装不下而让整个 tools/list 失败。
+        let over_flat = match self.service.check_resident(full, scope.budget) {
+            Ok(result) => result.detail.get("truncated").is_some(),
+            Err(_) => full > base,
+        };
+        if over_flat {
+            return self.respond_collapsed_tools(id, actor, &view, resident_only, dropped, base);
+        }
+        if let Err(e) = self.service.audit_event(
+            "tools_list_served",
+            audit_data(
+                audit_base("catalog", "tools", "list_tools", "ok"),
+                json!({
+                    "tools": names(kept),
+                    "resident_tokens": full,
+                    "flattened": view.flattened,
+                    "flattened_count": view.flattened_count
+                }),
+            ),
+            actor,
+        ) {
+            return err_tool(id, &e);
+        }
+        ok(
+            id,
+            json!({
+                "tools": kept,
+                "groups": view.groups,
+                "token_estimate": full,
+                "truncated": false,
+                "flattened": view.flattened,
+                "flattened_count": view.flattened_count
+            }),
+        )
+    }
+
+    /// 收缩形态响应：只回常驻项（内置 + 上游）并显式回显被裁掉的平铺能力组。
+    ///
+    /// `truncate` 策略与 fail 策略下"平铺项超预算"都走这里：上游基础工具是闭环入口，
+    /// 不能因为可选平铺项装不下而整单失败。
+    fn respond_collapsed_tools(
+        &self,
+        id: &Value,
+        actor: &Actor,
+        view: &CatalogView,
+        resident_only: Vec<Value>,
+        dropped: Vec<String>,
+        spent: i64,
+    ) -> Value {
+        if let Err(e) = self.service.audit_event(
+            "tools_list_served",
+            audit_data(
+                audit_base("catalog", "tools", "list_tools", "summary"),
+                json!({
+                    "tools": names(&resident_only),
+                    "resident_tokens": spent,
+                    "truncated": true,
+                    "dropped_groups": dropped,
+                    "flattened": false
+                }),
+            ),
+            actor,
+        ) {
+            return err_tool(id, &e);
+        }
+        ok(
+            id,
+            json!({
+                "tools": resident_only,
+                "groups": view.groups,
+                "truncated": true,
+                "dropped_groups": dropped,
+                "budget_spent": spent,
+                "token_estimate": spent,
+                "flattened": false
+            }),
+        )
     }
 
     pub(super) async fn handle_tools_call(
