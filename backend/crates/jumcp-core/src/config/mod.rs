@@ -3,14 +3,16 @@
 //! env 前缀为什么是 `JUMCP_MCP_`：与 Python Settings 的 env_prefix 对齐，部署只改 env 不改代码。
 //! 本模块保留组名/展示名门禁与 `Settings` 入口；租户策略、数据源引用、主体令牌见同目录兄弟模块。
 
-use crate::budget::OverflowPolicy;
+use crate::budget::{OverflowPolicy, RESIDENT_TOTAL_LIMIT};
 use crate::secret::SecretKey;
 use std::path::Path;
 
 mod principals;
+mod runtime;
 mod tenant;
 
 pub use principals::{AgentPrincipal, AgentTokens, constant_time_eq, is_principal_id};
+pub use runtime::RuntimeSettings;
 pub use tenant::{GroupDef, MIN_BUDGET, RoleDef, TenantPolicy};
 
 #[cfg(test)]
@@ -108,6 +110,9 @@ pub struct Settings {
     pub agent_tokens: AgentTokens,
     /// 静态客户端平铺阈值：可见 kind=tool 能力数 ≤ 阈值时直接平铺；0 表示禁用平铺。
     pub flatten_threshold: i64,
+    /// 常驻工具集（内置 + 上游工具 + 组索引）的 token 上限（`JUMCP_MCP_RESIDENT_LIMIT`，默认 2000）。
+    /// 实际判定取 min(本值, scope.budget)；角色/租户预算仍由 policy.toml 决定。
+    pub resident_limit: i64,
     pub groups_mode: String,
     /// 预算溢出策略：默认 fail；truncate 必须显式开启。
     pub budget_overflow: String,
@@ -140,6 +145,7 @@ impl Default for Settings {
             web_dir: String::new(),
             agent_tokens: AgentTokens::default(),
             flatten_threshold: 40,
+            resident_limit: RESIDENT_TOTAL_LIMIT,
             groups_mode: "strict".to_string(),
             budget_overflow: "fail".to_string(),
             upstream_stdio: false,
@@ -198,6 +204,12 @@ impl Settings {
         s.flatten_threshold = env_or("JUMCP_MCP_FLATTEN_THRESHOLD", "40")
             .parse::<i64>()
             .map_err(|_| "JUMCP_MCP_FLATTEN_THRESHOLD 非法".to_string())?;
+        s.resident_limit = env_or(
+            "JUMCP_MCP_RESIDENT_LIMIT",
+            &RESIDENT_TOTAL_LIMIT.to_string(),
+        )
+        .parse::<i64>()
+        .map_err(|_| "JUMCP_MCP_RESIDENT_LIMIT 非法".to_string())?;
         s.groups_mode = env_or("JUMCP_MCP_GROUPS_MODE", &s.groups_mode);
         s.budget_overflow = env_or("JUMCP_MCP_BUDGET_OVERFLOW", &s.budget_overflow);
         s.upstream_stdio = env_or("JUMCP_MCP_UPSTREAM_STDIO", "0") == "1";
@@ -277,6 +289,12 @@ impl Settings {
             return Err(format!(
                 "flatten_threshold 不能为负: {}",
                 self.flatten_threshold
+            ));
+        }
+        if self.resident_limit < MIN_BUDGET {
+            return Err(format!(
+                "JUMCP_MCP_RESIDENT_LIMIT 不能低于预算下限 {MIN_BUDGET}: {}",
+                self.resident_limit
             ));
         }
         if self.registry_path.is_empty() {

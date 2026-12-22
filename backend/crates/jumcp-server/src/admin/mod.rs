@@ -47,6 +47,7 @@ mod groups;
 mod packages;
 mod scoring;
 mod session;
+mod settings;
 mod stats;
 mod surface;
 mod tokens;
@@ -62,6 +63,7 @@ use self::groups::{
 };
 use self::packages::{install_package, list_catalog, uninstall_package, update_package_config};
 use self::session::{login, logout, session_info};
+use self::settings::{get_settings, update_settings};
 pub(crate) use self::stats::{
     STATS_DEFAULT_WINDOW_DAYS, static_audit_report, tool_candidates_report,
 };
@@ -134,6 +136,7 @@ pub fn router(state: AdminState) -> Router {
         .route("/capabilities/{id}/versions", get(capability_versions))
         .route("/capabilities/{id}/definition", put(update_definition))
         .route("/roles", get(list_roles))
+        .route("/settings", get(get_settings).put(update_settings))
         .route("/groups", get(list_groups).post(create_group))
         .route("/groups/{code}", put(update_group).delete(delete_group))
         .route(
@@ -449,6 +452,8 @@ pub fn routes() -> Vec<(&'static str, &'static str)> {
         ("GET", "/admin/capabilities/{id}/versions"),
         ("PUT", "/admin/capabilities/{id}/definition"),
         ("GET", "/admin/roles"),
+        ("GET", "/admin/settings"),
+        ("PUT", "/admin/settings"),
         ("GET", "/admin/groups"),
         ("POST", "/admin/groups"),
         ("PUT", "/admin/groups/{code}"),

@@ -88,6 +88,20 @@ fn intersect_gate() {
     assert!(s2.validate().is_ok());
 }
 #[test]
+fn resident_limit_floor() {
+    let low = Settings {
+        resident_limit: MIN_BUDGET - 1,
+        ..Default::default()
+    };
+    let err = low.validate().expect_err("低于预算下限必须拒绝");
+    assert!(err.contains("JUMCP_MCP_RESIDENT_LIMIT"), "{err}");
+    let ok = Settings {
+        resident_limit: 4000,
+        ..Default::default()
+    };
+    assert!(ok.validate().is_ok());
+}
+#[test]
 fn budget_overflow_closed_set() {
     let s = Settings {
         budget_overflow: "sometimes".to_string(),

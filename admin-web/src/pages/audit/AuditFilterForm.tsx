@@ -23,6 +23,7 @@ const OBJECT_TYPES: AuditObjectType[] = [
   'request',
   'token',
   'upstream',
+  'settings',
 ]
 
 /** 审计事件表单：草稿状态由面板持有，提交时才转成实际查询条件。 */

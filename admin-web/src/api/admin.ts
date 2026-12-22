@@ -43,6 +43,8 @@ import type {
   RejectedCapability,
   ReviewQueueItem,
   RolePage,
+  RuntimeSettingsView,
+  SettingsOverrides,
   TokenOptions,
   ToolCallsPage,
   ToolCandidatesPayload,
@@ -278,6 +280,21 @@ export async function fetchGroups(query: GroupQuery = {}, signal?: AbortSignal):
 /** 角色清单：组维护、令牌与审计的角色展示名都取自这里，令牌/审计里仍传 code。 */
 export async function fetchRoles(signal?: AbortSignal): Promise<RolePage> {
   return request<RolePage>('/admin/roles', { signal })
+}
+
+/** 系统设置：默认值、覆盖值与生效值一次返回。 */
+export async function fetchRuntimeSettings(signal?: AbortSignal): Promise<RuntimeSettingsView> {
+  return request<RuntimeSettingsView>('/admin/settings', { signal })
+}
+
+/** 全量替换运行期覆盖：字段为 null / 缺省即回落默认，保存后下一次请求生效。 */
+export async function updateRuntimeSettings(
+  overrides: SettingsOverrides,
+): Promise<RuntimeSettingsView> {
+  return request<RuntimeSettingsView>('/admin/settings', {
+    method: 'PUT',
+    body: overrides,
+  })
 }
 
 export async function createGroup(input: GroupCreateInput): Promise<GroupItem> {

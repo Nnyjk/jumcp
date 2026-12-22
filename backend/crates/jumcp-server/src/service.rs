@@ -8,7 +8,7 @@ use jumcp_core::audit::{ActorRef, AuditEvent, AuditLog, ChainVerdict};
 use jumcp_core::budget::{
     BudgetCaps, BudgetCheckResult, BudgetLedger, OverflowPolicy, estimate_tokens,
 };
-use jumcp_core::config::{GroupDef, Settings, TenantPolicy};
+use jumcp_core::config::{GroupDef, RuntimeSettings, Settings, TenantPolicy};
 use jumcp_core::entry::{Actor, EffectiveScope, GroupRequest, resolve_scope};
 use jumcp_core::errors::McpError;
 use jumcp_core::registry::CapabilityStore;
@@ -72,13 +72,17 @@ pub struct Service {
 impl Service {
     pub fn new(settings: Settings) -> Self {
         let scope = default_scope(&settings);
+        let caps = BudgetCaps {
+            resident_limit: settings.resident_limit,
+            ..BudgetCaps::default()
+        };
         Self {
             settings,
             catalog: Catalog::default(),
             store: None,
             audit: None,
             scope,
-            budget: Mutex::new(BudgetLedger::new(None)),
+            budget: Mutex::new(BudgetLedger::new(Some(caps))),
             templates: None,
             upstreams: None,
             session_id: "default".to_string(),
@@ -173,8 +177,54 @@ impl Service {
         Actor::new("default", &default_role(&self.settings).unwrap_or_default())
     }
 
-    pub fn overflow_policy(&self) -> OverflowPolicy {
-        self.settings.overflow_policy()
+    /// 运行期覆盖（管理台写入）；store 未注入时无覆盖，全部回落默认值。
+    pub fn runtime_settings(&self) -> Result<RuntimeSettings, McpError> {
+        match self.store.as_deref() {
+            Some(store) => store.runtime_settings(),
+            None => Ok(RuntimeSettings::default()),
+        }
+    }
+
+    pub fn effective_resident_limit(&self, overrides: &RuntimeSettings) -> i64 {
+        overrides
+            .resident_limit
+            .unwrap_or(self.settings.resident_limit)
+    }
+
+    pub fn effective_flatten_threshold(&self, overrides: &RuntimeSettings) -> i64 {
+        overrides
+            .flatten_threshold
+            .unwrap_or(self.settings.flatten_threshold)
+    }
+
+    pub fn effective_overflow_policy(&self, overrides: &RuntimeSettings) -> OverflowPolicy {
+        let value = overrides
+            .budget_overflow
+            .as_deref()
+            .unwrap_or(self.settings.budget_overflow.as_str());
+        if value == "truncate" {
+            OverflowPolicy::Truncate
+        } else {
+            OverflowPolicy::Fail
+        }
+    }
+
+    /// 当前生效的常驻上限（覆盖值优先，其次 `JUMCP_MCP_RESIDENT_LIMIT`）。
+    pub fn resident_limit(&self) -> Result<i64, McpError> {
+        let overrides = self.runtime_settings()?;
+        Ok(self.effective_resident_limit(&overrides))
+    }
+
+    /// 当前生效的平铺阈值（覆盖值优先，其次 `JUMCP_MCP_FLATTEN_THRESHOLD`）。
+    pub fn flatten_threshold(&self) -> Result<i64, McpError> {
+        let overrides = self.runtime_settings()?;
+        Ok(self.effective_flatten_threshold(&overrides))
+    }
+
+    /// 当前生效的预算溢出策略（覆盖值优先，其次 `JUMCP_MCP_BUDGET_OVERFLOW`）。
+    pub fn overflow_policy(&self) -> Result<OverflowPolicy, McpError> {
+        let overrides = self.runtime_settings()?;
+        Ok(self.effective_overflow_policy(&overrides))
     }
 
     /// HTTP `/mcp` 的唯一鉴权：`Authorization: Bearer <数据库 access token>`。
@@ -240,8 +290,11 @@ impl Service {
         resident_tokens: i64,
         budget: i64,
     ) -> Result<BudgetCheckResult, McpError> {
+        let overrides = self.runtime_settings()?;
+        let limit = self.effective_resident_limit(&overrides);
+        let policy = self.effective_overflow_policy(&overrides);
         let ledger = self.budget.lock().map_err(|_| McpError::lock())?;
-        ledger.check_resident(resident_tokens, budget, self.overflow_policy())
+        ledger.check_resident_with_limit(resident_tokens, budget, limit, policy)
     }
 
     /// schema 预算预检：`session_key` 是请求身份派生出的会话键（见 `session_key`），
@@ -252,8 +305,10 @@ impl Service {
         incoming_tokens: i64,
         budget: i64,
     ) -> Result<BudgetCheckResult, McpError> {
+        let overrides = self.runtime_settings()?;
+        let policy = self.effective_overflow_policy(&overrides);
         let mut ledger = self.budget.lock().map_err(|_| McpError::lock())?;
-        Ok(ledger.check_schema(session_key, incoming_tokens, budget, self.overflow_policy()))
+        Ok(ledger.check_schema(session_key, incoming_tokens, budget, policy))
     }
 
     pub fn record_schema(&self, session_key: &str, token_cost: i64) -> Result<(), McpError> {
@@ -355,6 +410,15 @@ impl Service {
         let Some(store) = self.store.as_deref() else {
             return Ok(policy);
         };
+        let overrides = store.runtime_settings()?;
+        if let Some(cap) = overrides.tenant_budget_cap {
+            policy.tenant_budget_cap = cap;
+        }
+        for (role, budget) in overrides.role_budgets {
+            if let Some(def) = policy.roles.get_mut(&role) {
+                def.default_budget = budget;
+            }
+        }
         for group in store.managed_groups()? {
             if policy.groups.iter().any(|g| g.code == group.code) {
                 continue;

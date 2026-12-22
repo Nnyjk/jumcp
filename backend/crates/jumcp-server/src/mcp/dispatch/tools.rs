@@ -52,10 +52,7 @@ impl McpServer {
                 && let Some(obj) = e.data.as_object_mut()
             {
                 obj.insert("flattened_count".into(), json!(view.flattened_count));
-                obj.insert(
-                    "flatten_threshold".into(),
-                    json!(self.service.settings.flatten_threshold),
-                );
+                obj.insert("flatten_threshold".into(), json!(view.flatten_threshold));
                 obj.insert(
                     "suggestions".into(),
                     json!([
