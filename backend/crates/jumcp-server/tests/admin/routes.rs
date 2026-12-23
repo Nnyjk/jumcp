@@ -36,6 +36,7 @@ async fn routes_are_documented() {
     );
     assert!(table.iter().any(|(_, path)| *path == "/admin/me"));
     assert!(table.iter().any(|(_, path)| *path == "/admin/roles"));
+    assert!(table.iter().any(|(_, path)| *path == "/admin/settings"));
     assert!(table.iter().any(|(_, path)| *path == "/admin/groups"));
     assert!(
         table
@@ -113,7 +114,7 @@ async fn routes_are_documented() {
             .iter()
             .any(|(method, path)| *method == "GET" && *path == "/admin/audit/verify")
     );
-    assert_eq!(table.len(), 51);
+    assert_eq!(table.len(), 53);
 }
 
 /// 未配置传输密钥时必须是 503 + 专用错误码：前端据此隐藏"密文提交"而不是报通用 500。

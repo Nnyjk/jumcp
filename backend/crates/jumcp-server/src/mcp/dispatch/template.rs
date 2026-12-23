@@ -258,7 +258,11 @@ impl McpServer {
                     "scope": "max_result_tokens"
                 }),
             );
-            if self.service.overflow_policy() == OverflowPolicy::Fail {
+            let overflow = match self.service.overflow_policy() {
+                Ok(policy) => policy,
+                Err(e) => return err_tool(id, &e),
+            };
+            if overflow == OverflowPolicy::Fail {
                 let payload = audit_data(
                     audit_base("template", template_id, "invoke", "error"),
                     json!({

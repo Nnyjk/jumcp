@@ -16,6 +16,7 @@ export type IconName =
   | 'account'
   | 'tools'
   | 'groups'
+  | 'settings'
   | 'key'
   | 'link'
   | 'sun'
@@ -90,6 +91,12 @@ const PATHS: Record<IconName, ReactNode> = {
     <>
       <circle cx="8.2" cy="15.8" r="3.9" />
       <path d="m11 13 8.2-8.2M16.4 7.6l2.4 2.4M14.2 9.8l2.4 2.4" />
+    </>
+  ),
+  settings: (
+    <>
+      <circle cx="12" cy="12" r="3.1" />
+      <path d="M12 3.4v2.1M12 18.5v2.1M3.4 12h2.1M18.5 12h2.1M6 6l1.5 1.5M16.5 16.5 18 18M18 6l-1.5 1.5M7.5 16.5 6 18" />
     </>
   ),
   sun: (

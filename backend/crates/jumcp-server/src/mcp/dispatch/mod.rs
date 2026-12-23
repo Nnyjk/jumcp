@@ -247,7 +247,7 @@ impl McpServer {
     /// 注册表/内存目录里的 managed 工具与模板。模板只有在 `discoverable ∧ callable` 同时
     /// 成立时才作为直接工具列出；只可发现不可调用的模板不进入调用清单。
     async fn catalog_view(&self, scope: &EffectiveScope) -> Result<CatalogView, McpError> {
-        let threshold = self.service.settings.flatten_threshold;
+        let threshold = self.service.flatten_threshold()?;
         let visible = self
             .service
             .visible_capabilities_with_upstreams(scope)
@@ -291,6 +291,7 @@ impl McpServer {
             flattened: flatten,
             flattened_count: if flatten { visible_tools.len() } else { 0 },
             groups: catalog::group_counts(&visible),
+            flatten_threshold: threshold,
         })
     }
 
@@ -379,6 +380,7 @@ pub(super) struct CatalogView {
     pub(super) flattened: bool,
     pub(super) flattened_count: usize,
     pub(super) groups: Vec<Value>,
+    pub(super) flatten_threshold: i64,
 }
 
 /// `_meta` 会话 scope 的分桶键：有 token 时按 token id，否则按 actor_id（stdio/测试）。

@@ -63,6 +63,7 @@ export const OBJECT_TYPE_LABEL: Record<AuditObjectType, string> = {
   upstream: '上游接入',
   admin_user: '管理账户',
   session: '管理会话',
+  settings: '系统设置',
 }
 
 export const ACTION_LABEL: Record<AuditAction, string> = {
@@ -81,6 +82,7 @@ export const ACTION_LABEL: Record<AuditAction, string> = {
   token_reissue: '重新签发令牌',
   token_update: '修改令牌',
   token_delete: '删除令牌',
+  settings_update: '修改系统设置',
   invoke: '调用',
   search: '检索',
   describe: '查看描述',

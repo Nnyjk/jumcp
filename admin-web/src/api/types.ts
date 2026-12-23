@@ -34,6 +34,7 @@ export type AuditObjectType =
   | 'upstream'
   | 'admin_user'
   | 'session'
+  | 'settings'
 
 /** 审计动作：治理动作与运行期动作分开取值，但共用同一字段。 */
 export type AuditAction =
@@ -54,6 +55,7 @@ export type AuditAction =
   | 'token_revoke'
   | 'token_reissue'
   | 'token_delete'
+  | 'settings_update'
   | 'invoke'
   | 'search'
   | 'describe'
@@ -500,6 +502,49 @@ export interface RoleItem {
 /** GET /admin/roles：角色清单不分页。 */
 export interface RolePage {
   items: RoleItem[]
+}
+
+export type BudgetOverflowPolicy = 'fail' | 'truncate'
+
+/** 系统设置里的角色预算条目（默认值或生效值）。 */
+export interface SettingsRoleBudget {
+  code: string
+  name: string
+  default_budget: number
+}
+
+/** 系统设置默认值：来自环境变量与 config/policy.toml。 */
+export interface SettingsDefaults {
+  resident_limit: number
+  flatten_threshold: number
+  budget_overflow: BudgetOverflowPolicy
+  tenant_budget_cap: number
+  roles: SettingsRoleBudget[]
+}
+
+/** 系统设置覆盖值：null / 空对象表示回落默认。 */
+export interface SettingsOverrides {
+  resident_limit: number | null
+  flatten_threshold: number | null
+  budget_overflow: BudgetOverflowPolicy | null
+  tenant_budget_cap: number | null
+  role_budgets: Record<string, number>
+}
+
+/** 系统设置实际生效值。 */
+export interface SettingsEffective {
+  resident_limit: number
+  flatten_threshold: number
+  budget_overflow: BudgetOverflowPolicy
+  tenant_budget_cap: number
+  roles: SettingsRoleBudget[]
+}
+
+/** GET /admin/settings 与 PUT /admin/settings 的响应。 */
+export interface RuntimeSettingsView {
+  defaults: SettingsDefaults
+  overrides: SettingsOverrides
+  effective: SettingsEffective
 }
 
 /** 管理账户状态：disabled 不能再登录，但历史审计记录保留。 */
