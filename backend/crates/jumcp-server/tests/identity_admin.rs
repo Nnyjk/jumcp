@@ -1241,7 +1241,17 @@ async fn admin_tool_candidates_matches_the_admin_endpoint() {
     assert_eq!(via_mcp["weights"], via_http["weights"]);
     assert_eq!(via_mcp["candidates"], via_http["candidates"]);
     assert_eq!(via_mcp["candidates"][0]["subject"], json!("env_air.orders"));
-    assert_eq!(via_mcp["candidates"][0]["score"], json!(1.5));
+    assert_eq!(via_mcp["candidates"][0]["actionable"], json!(true));
+    assert_eq!(
+        via_mcp["candidates"][0]["coverage"]["status"],
+        json!("uncovered")
+    );
+    assert!(
+        via_mcp["candidates"][0]["score"]
+            .as_f64()
+            .is_some_and(|s| s > 0.0),
+        "{via_mcp}"
+    );
 
     // 管理台的这次查询本身不得变成一个候选（平台面事件不进评分）。
     let after = call_tool(&h.app, ADMIN_TOKEN, "admin_tool_candidates", json!({})).await;

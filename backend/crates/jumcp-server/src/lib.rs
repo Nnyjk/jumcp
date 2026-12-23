@@ -6,6 +6,7 @@ pub mod catalog;
 pub mod discovery;
 pub mod mcp;
 pub mod preflight;
+pub mod search;
 pub mod service;
 pub mod static_audit;
 pub mod templates_boot;

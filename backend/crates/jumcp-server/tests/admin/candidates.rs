@@ -1,7 +1,7 @@
-//! 定制化 tool 候选加权评分：三条规则的端到端契约（审计事实 → `/admin/tools/candidates`）。
+//! 定制化 tool 候选多维度价值评分：端到端契约（审计事实 + 注册表模板 → `/admin/tools/candidates`）。
 //!
 //! 断言直接落在真实实现上：事件按上游工具调用的真实载荷形状写进审计库，再走 HTTP 管理面，
-//! 因此"事实抽取 → 纯函数打分 → 响应投影"整条链一起被锁住。
+//! 因此"事实抽取 → 覆盖态对照 → 纯函数多维打分 → 响应投影"整条链一起被锁住。
 
 use crate::fixtures::*;
 use crate::support::*;
@@ -13,6 +13,10 @@ const SQL_UPSTREAM: (&str, &str) = ("ch", "query");
 
 fn sql(table: &str) -> Value {
     json!({"sql": format!("SELECT id FROM {table} LIMIT 10")})
+}
+
+fn sql_day(table: &str, day: &str) -> Value {
+    json!({"sql": format!("SELECT id FROM {table} WHERE day = '{day}' LIMIT 10")})
 }
 
 fn candidates_of(body: &Value) -> Vec<Value> {
@@ -33,25 +37,29 @@ fn find_candidate<'a>(body: &'a Value, subject: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("候选里缺少 {subject}: {body}"))
 }
 
-/// 规则一：同一令牌在短窗口内连续查同一张表，后半段逐次加分（递增权重，非常数）。
-///
-/// 6 次 → ⌈6/2⌉=3，第 4/5/6 次分别 +1.5/+3.0/+4.5，合计 9.0；同时验证单次调用不成候选
-/// （分数 0 的对象不占 `limit`），以及没有上游归属的内置工具事件不入选。
+fn has_signal(candidate: &Value, name: &str) -> bool {
+    candidate["signals"]
+        .as_array()
+        .is_some_and(|list| list.iter().any(|v| v == name))
+}
+
+/// 多维评分基础契约：连续调用产生正分且输出 breakdown/signals/tier/sample_arguments；
+/// 单次调用、从未成功与内置工具调用都不入选。
 #[tokio::test]
 async fn consecutive_refinement_weights_the_tail_of_a_segment() {
     let h = harness();
-    for minutes in [60, 59, 58, 57, 56, 55] {
+    for (index, minutes) in [60, 59, 58, 57, 56, 55].into_iter().enumerate() {
         upstream_call(
             &h.audit,
             minutes,
             "tok-a",
             "ok",
-            sql("env_air.orders"),
+            sql_day("env_air.orders", &format!("2026-12-0{}", index + 1)),
             SQL_UPSTREAM.0,
             SQL_UPSTREAM.1,
         );
     }
-    // 单次成功调用：没有任何收紧证据，不该出现在候选里。
+    // 单次成功调用：没有复现/收紧证据，不该出现在候选里。
     upstream_call(
         &h.audit,
         40,
@@ -61,7 +69,7 @@ async fn consecutive_refinement_weights_the_tail_of_a_segment() {
         SQL_UPSTREAM.0,
         SQL_UPSTREAM.1,
     );
-    // 内置工具调用（无 upstream 归属）：即使连续查同一张表也不参与候选。
+    // 内置工具调用（无 upstream 归属）：不参与候选。
     for minutes in [30, 29, 28] {
         tool_call(&h.audit, minutes, "s-builtin", "ok", Some(10));
     }
@@ -70,29 +78,42 @@ async fn consecutive_refinement_weights_the_tail_of_a_segment() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["window"]["days"], json!(7), "默认窗口 7 天");
     assert_eq!(body["truncated"], json!(false));
-    assert_eq!(
-        body["weights"]["refine_step"],
-        json!(1.5),
-        "权重随结果回显，分数才可解释"
-    );
+    assert_eq!(body["weights"]["refine_step"], json!(1.0));
     assert_eq!(body["weights"]["segment_gap_seconds"], json!(600));
+    assert_eq!(body["weights"]["multi_day_bonus"], json!(2.5));
 
     let orders = find_candidate(&body, "env_air.orders");
     assert_eq!(orders["family"], json!("sql"));
     assert_eq!(orders["upstream_id"], json!("ch"));
     assert_eq!(orders["upstream_tool"], json!("query"));
+    assert_eq!(orders["actionable"], json!(true));
     assert_eq!(orders["calls"], json!(6));
+    assert_eq!(orders["ok_calls"], json!(6));
     assert_eq!(orders["longest_segment"], json!(6));
-    assert_eq!(orders["refined_calls"], json!(3), "只有后半段 3 次被加权");
+    assert_eq!(orders["refined_calls"], json!(3), "后半段 3 次被加权");
     assert_eq!(orders["failures"], json!(0));
     assert_eq!(orders["distinct_tokens"], json!(1));
-    assert_eq!(orders["score"], json!(9.0), "1.5+3.0+4.5");
-    let reasons = orders["reasons"].as_array().expect("reasons");
+    assert_eq!(orders["dominant_shape_ratio"], json!(1.0));
+    assert_eq!(orders["distinct_variants"], json!(6));
+    assert_eq!(orders["coverage"]["status"], json!("uncovered"));
+    assert!(has_signal(orders, "parameterizable"), "{orders}");
+    assert!(has_signal(orders, "one_off_burst"), "{orders}");
+    assert_eq!(orders["breakdown"]["refinement"], json!(6.0));
     assert!(
-        reasons
-            .iter()
-            .any(|r| r.as_str().unwrap_or_default().contains("后半段 3 次")),
-        "{reasons:?}"
+        orders["breakdown"]["templateability"]
+            .as_f64()
+            .is_some_and(|v| v >= 4.5),
+        "{orders}"
+    );
+    assert!(
+        orders["dominant_shape"]
+            .as_str()
+            .is_some_and(|s| s.contains("where day = ?")),
+        "{orders}"
+    );
+    assert_eq!(
+        orders["sample_arguments"],
+        sql_day("env_air.orders", "2026-12-06")
     );
 
     assert_eq!(
@@ -101,7 +122,6 @@ async fn consecutive_refinement_weights_the_tail_of_a_segment() {
         "单次调用与内置调用都不入候选"
     );
 
-    // 静态审计与实时接口共用同一份装配：来源、扫描规模、最近一次调用证据都必须随结果给出。
     assert_eq!(body["source"], json!("live"));
     assert!(
         body["generated_at"].as_str().is_some_and(|s| !s.is_empty()),
@@ -109,60 +129,46 @@ async fn consecutive_refinement_weights_the_tail_of_a_segment() {
     );
     assert_eq!(body["scanned_calls"], json!(10), "窗口内全部 tool_call");
     assert_eq!(orders["last_outcome"], json!("ok"));
-    assert_eq!(orders["last_arguments"], sql("env_air.orders"));
-    assert!(
-        orders["last_call_at"]
-            .as_str()
-            .is_some_and(|s| !s.is_empty()),
-        "{orders}"
+    assert_eq!(
+        orders["last_arguments"],
+        sql_day("env_air.orders", "2026-12-06")
     );
 }
 
-/// 规则二：失败的调用扣分，能压过短段收索引来的加分；扣成非正分的对象直接出局。
+/// 跨天稳定复用 + 固定 SQL 变参应高于单日突发 ad-hoc 探索，且 sample_arguments 避开末尾失败入参。
 #[tokio::test]
-async fn failed_calls_subtract_points() {
+async fn recurring_parameterizable_outranks_adhoc_and_picks_successful_sample() {
     let h = harness();
-    // 干净对象：4 次连续成功 → 1.5+3.0 = 4.5。
-    for minutes in [40, 39, 38, 37] {
+    // 跨 4 天每天 1 次同结构变参查询（旧规则得 0 分，新模型应排第一且为 high）。
+    for day in [3, 2, 1, 0] {
         upstream_call(
             &h.audit,
-            minutes,
+            day * 24 * 60 + 15,
             "tok-a",
             "ok",
-            sql("env.clean"),
+            sql_day("env_air.daily_kpi", &format!("2026-12-1{day}")),
             SQL_UPSTREAM.0,
             SQL_UPSTREAM.1,
         );
     }
-    // 抖动对象：4 次成功 + 1 次失败 → 段长 5，后半段 2 次 (1.5+3.0) 再扣 2.0 = 2.5。
-    for minutes in [30, 29, 28, 27] {
-        upstream_call(
-            &h.audit,
-            minutes,
-            "tok-a",
-            "ok",
-            sql("env.flaky"),
-            SQL_UPSTREAM.0,
-            SQL_UPSTREAM.1,
-        );
-    }
+    // 再追加一条最近失败调用：last_arguments 记录失败原文，但 sample_arguments 仍保留成功主结构 SQL。
     upstream_call(
         &h.audit,
-        26,
+        5,
         "tok-a",
         "error",
-        sql("env.flaky"),
+        json!({"sql": "SELECT broken_col FROM env_air.daily_kpi LIMIT 1"}),
         SQL_UPSTREAM.0,
         SQL_UPSTREAM.1,
     );
-    // 失败对象：一次成功 + 一次失败 → 1.5-2.0 < 0，整条出局。
-    for (minutes, outcome) in [(20, "ok"), (19, "error")] {
+    // 单日 4 次结构完全不同的 ad-hoc 探索。
+    for (idx, minutes) in [40, 39, 38, 37].into_iter().enumerate() {
         upstream_call(
             &h.audit,
             minutes,
             "tok-a",
-            outcome,
-            sql("env.broken"),
+            "ok",
+            json!({"sql": format!("SELECT col_{idx}, count(*) FROM env_air.adhoc GROUP BY col_{idx} LIMIT 10")}),
             SQL_UPSTREAM.0,
             SQL_UPSTREAM.1,
         );
@@ -172,32 +178,176 @@ async fn failed_calls_subtract_points() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
         candidates_of(&body),
-        vec![json!("env.clean"), json!("env.flaky")],
-        "干净对象排在抖动对象之前，净分为负的对象出局"
+        vec![json!("env_air.daily_kpi"), json!("env_air.adhoc")]
+    );
+    let kpi = find_candidate(&body, "env_air.daily_kpi");
+    assert_eq!(kpi["active_days"], json!(4));
+    assert_eq!(kpi["tier"], json!("high"));
+    assert!(has_signal(kpi, "recurring"), "{kpi}");
+    assert!(has_signal(kpi, "parameterizable"), "{kpi}");
+    assert_eq!(
+        kpi["last_arguments"],
+        json!({"sql": "SELECT broken_col FROM env_air.daily_kpi LIMIT 1"})
+    );
+    assert_eq!(
+        kpi["sample_arguments"],
+        sql_day("env_air.daily_kpi", "2026-12-10"),
+        "推荐样例必须取主结构最近一次成功 SQL，而不是最后一次失败 SQL"
     );
 
-    let clean = find_candidate(&body, "env.clean");
-    assert_eq!(clean["score"], json!(4.5));
-    assert_eq!(clean["failures"], json!(0));
+    let adhoc = find_candidate(&body, "env_air.adhoc");
+    assert!(has_signal(adhoc, "ad_hoc_diverse"), "{adhoc}");
+}
+
+/// 区分“试错后收敛成功（正收益）”与“未收敛持续失败（扣分/出局）”。
+#[tokio::test]
+async fn failed_calls_distinguish_convergence_from_unconverged_errors() {
+    let h = harness();
+    // 试错后收敛：先错 2 次后成功 2 次 → 试错收敛加分，未收敛失败为 0。
+    for (minutes, outcome) in [(50, "error"), (49, "error"), (48, "ok"), (47, "ok")] {
+        upstream_call(
+            &h.audit,
+            minutes,
+            "tok-a",
+            outcome,
+            sql("env.converged"),
+            SQL_UPSTREAM.0,
+            SQL_UPSTREAM.1,
+        );
+    }
+    // 末尾失败（未收敛）：2 次成功 + 1 次失败 → 扣 2.0 分。
+    for (minutes, outcome) in [(30, "ok"), (29, "ok"), (28, "error")] {
+        upstream_call(
+            &h.audit,
+            minutes,
+            "tok-a",
+            outcome,
+            sql("env.flaky"),
+            SQL_UPSTREAM.0,
+            SQL_UPSTREAM.1,
+        );
+    }
+    // 全部失败：直接出局。
+    for minutes in [20, 19] {
+        upstream_call(
+            &h.audit,
+            minutes,
+            "tok-a",
+            "error",
+            sql("env.broken"),
+            SQL_UPSTREAM.0,
+            SQL_UPSTREAM.1,
+        );
+    }
+
+    let (status, body) = call(&h.app, Req::get("/admin/tools/candidates")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let converged = find_candidate(&body, "env.converged");
     let flaky = find_candidate(&body, "env.flaky");
-    assert_eq!(flaky["score"], json!(2.5), "4.5 - 2.0");
-    assert_eq!(flaky["failures"], json!(1));
-    assert_eq!(flaky["refined_calls"], json!(2));
-    let reasons = flaky["reasons"].as_array().expect("reasons");
+    assert_eq!(converged["converged_retries"], json!(2));
+    assert_eq!(converged["breakdown"]["reliability_penalty"], json!(0.0));
+    assert!(has_signal(converged, "trial_and_error_converged"));
+    assert_eq!(flaky["breakdown"]["reliability_penalty"], json!(-2.0));
     assert!(
-        reasons
-            .iter()
-            .any(|r| r.as_str().unwrap_or_default().contains("1 次调用失败")),
-        "{reasons:?}"
+        converged["score"].as_f64().unwrap() > flaky["score"].as_f64().unwrap(),
+        "试错收敛对象应排在末尾失败对象之前"
+    );
+    assert!(
+        !candidates_of(&body).contains(&json!("env.broken")),
+        "从未成功的对象必须出局"
     );
 }
 
-/// 规则三：不同令牌访问同一对象获得小幅加分（广度证据），但权重小于深度证据；
-/// 加分封顶 6.0，避免"十个令牌各碰一次"盖过真正被反复收紧的对象。
+/// 已固化覆盖反馈：已发布且活跃复用的模板被降权；已发布但被绕过的模板保留曝光并标 `covered_bypassed`。
+#[tokio::test]
+async fn coverage_tracks_published_active_vs_bypassed_and_draft_templates() {
+    let h = harness();
+    // 1. 注册并发布两个模板，一个有活跃 template_run，另一个无人调用（被绕过）。
+    let make_tpl = |id: &str, table: &str| {
+        json!({
+            "template": {
+                "template_id": id,
+                "group": "db.read.core",
+                "risk": "read",
+                "description": id,
+                "sql": format!("SELECT id FROM {table} WHERE day = :day LIMIT 10"),
+                "target": {"upstream": SQL_UPSTREAM.0, "tool": SQL_UPSTREAM.1},
+                "params": [{"name": "day", "type": "string", "required": true}]
+            }
+        })
+    };
+    for (id, table, publish_it) in [
+        ("env.active_tpl", "env.active_table", true),
+        ("env.bypassed_tpl", "env.bypassed_table", true),
+        ("env.draft_tpl", "env.draft_table", false),
+    ] {
+        h.store
+            .register(id, "template", "db.read.core", "read", make_tpl(id, table))
+            .expect("register");
+        if publish_it {
+            h.store.submit_for_review(id, "alice").expect("submit");
+            h.store
+                .promote_to_published(id, "ap-1", "bob")
+                .expect("publish");
+        }
+    }
+    // 给 active_tpl 写入足够的 template_run（表示模板已被稳定复用）。
+    for minutes in [50, 40, 30, 20] {
+        template_run(
+            &h.audit,
+            "env.active_tpl",
+            minutes,
+            "s-tpl",
+            "ok",
+            "miss",
+            Some(120),
+        );
+    }
+    // 三张表在窗口内都有跨天上游调用。
+    for table in ["env.active_table", "env.bypassed_table", "env.draft_table"] {
+        for day in [2, 1, 0] {
+            upstream_call(
+                &h.audit,
+                day * 24 * 60 + 10,
+                "tok-a",
+                "ok",
+                sql_day(table, &format!("2026-12-0{}", day + 1)),
+                SQL_UPSTREAM.0,
+                SQL_UPSTREAM.1,
+            );
+        }
+    }
+
+    let (status, body) = call(&h.app, Req::get("/admin/tools/candidates")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let bypassed = find_candidate(&body, "env.bypassed_table");
+    let draft = find_candidate(&body, "env.draft_table");
+    let active = find_candidate(&body, "env.active_table");
+
+    assert_eq!(bypassed["coverage"]["status"], json!("covered_bypassed"));
+    assert_eq!(
+        bypassed["coverage"]["templates"],
+        json!(["env.bypassed_tpl"])
+    );
+    assert!(has_signal(bypassed, "covered_bypassed"));
+
+    assert_eq!(draft["coverage"]["status"], json!("draft_exists"));
+    assert_eq!(draft["coverage"]["templates"], json!(["env.draft_tpl"]));
+    assert!(has_signal(draft, "draft_exists"));
+
+    assert_eq!(active["coverage"]["status"], json!("covered_active"));
+    assert_eq!(active["coverage"]["template_calls"], json!(4));
+    assert!(has_signal(active, "covered_active"));
+    assert!(
+        bypassed["score"].as_f64().unwrap() > active["score"].as_f64().unwrap(),
+        "被绕过的模板对象优先级应高于已被正常覆盖的对象"
+    );
+}
+
+/// 广度规则：不同令牌访问同一对象获得加分并封顶 6.0。
 #[tokio::test]
 async fn distinct_tokens_add_a_small_capped_bonus() {
     let h = harness();
-    // 两个令牌各 2 次连续调用：1.5+1.5 基础分 + 2.0 广度加分 = 5.0。
     for (token, minutes) in [("tok-a", 50), ("tok-a", 49), ("tok-b", 40), ("tok-b", 39)] {
         upstream_call(
             &h.audit,
@@ -209,7 +359,6 @@ async fn distinct_tokens_add_a_small_capped_bonus() {
             SQL_UPSTREAM.1,
         );
     }
-    // 单令牌 4 次连续收紧：1.5+3.0 = 4.5，没有广度加分。
     for minutes in [20, 19, 18, 17] {
         upstream_call(
             &h.audit,
@@ -221,7 +370,6 @@ async fn distinct_tokens_add_a_small_capped_bonus() {
             SQL_UPSTREAM.1,
         );
     }
-    // 五个令牌各 2 次：(5-1)*2.0 封顶 6.0，加上 5 段各 1.5 的基础分。
     for (index, token) in ["tok-1", "tok-2", "tok-3", "tok-4", "tok-5"]
         .into_iter()
         .enumerate()
@@ -248,28 +396,20 @@ async fn distinct_tokens_add_a_small_capped_bonus() {
             json!("env.crowded"),
             json!("env.shared"),
             json!("env.single")
-        ],
-        "多令牌对象越过单令牌对象；广度加分封顶后不会无限膨胀"
+        ]
     );
 
     let shared = find_candidate(&body, "env.shared");
     assert_eq!(shared["distinct_tokens"], json!(2));
-    assert_eq!(shared["score"], json!(5.0), "1.5+1.5+2.0");
-    assert_eq!(find_candidate(&body, "env.single")["score"], json!(4.5));
+    assert_eq!(shared["breakdown"]["breadth"], json!(2.0));
+    assert!(has_signal(shared, "multi_token"));
 
     let crowded = find_candidate(&body, "env.crowded");
     assert_eq!(crowded["distinct_tokens"], json!(5));
-    assert_eq!(crowded["score"], json!(13.5), "5*1.5 + 封顶 6.0");
-    let reasons = crowded["reasons"].as_array().expect("reasons");
-    assert!(
-        reasons
-            .iter()
-            .any(|r| r.as_str().unwrap_or_default().contains("加 6.0 分")),
-        "{reasons:?}"
-    );
+    assert_eq!(crowded["breakdown"]["breadth"], json!(6.0));
 }
 
-/// 接口与文件对象按"对象"聚合：URL 的查询串是变化的条件，不是新的对象。
+/// 接口、文件与无对象工具按对象聚合；非 SQL 族标 `actionable=false` 与 `non_sql_manual`。
 #[tokio::test]
 async fn subjects_group_by_object_not_by_condition() {
     let h = harness();
@@ -295,7 +435,6 @@ async fn subjects_group_by_object_not_by_condition() {
             "read_file",
         );
     }
-    // 无对象参数的上游工具：退回到上游工具全名，仍然是一条可固化的候选。
     for minutes in [10, 9] {
         upstream_call(
             &h.audit,
@@ -310,30 +449,19 @@ async fn subjects_group_by_object_not_by_condition() {
 
     let (status, body) = call(&h.app, Req::get("/admin/tools/candidates")).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(
-        candidates_of(&body),
-        vec![
-            json!("api.example.com/orders"),
-            json!("/data/exports/orders.csv"),
-            json!("crm/list_database")
-        ],
-        "查询串不得把同一接口拆成三个对象"
-    );
-    assert_eq!(
-        find_candidate(&body, "api.example.com/orders")["family"],
-        json!("http")
-    );
-    assert_eq!(
-        find_candidate(&body, "/data/exports/orders.csv")["family"],
-        json!("file")
-    );
-    assert_eq!(
-        find_candidate(&body, "crm/list_database")["family"],
-        json!("tool")
-    );
+    let http = find_candidate(&body, "api.example.com/orders");
+    let file = find_candidate(&body, "/data/exports/orders.csv");
+    let tool = find_candidate(&body, "crm/list_database");
+    assert_eq!(http["family"], json!("http"));
+    assert_eq!(file["family"], json!("file"));
+    assert_eq!(tool["family"], json!("tool"));
+    for non_sql in [http, file, tool] {
+        assert_eq!(non_sql["actionable"], json!(false));
+        assert!(has_signal(non_sql, "non_sql_manual"));
+    }
 }
 
-/// 窗口/条数夹紧与未知参数拒绝：与统计台账同一口径，未支持的过滤键必须报错而不是静默忽略。
+/// 窗口/条数夹紧与未知参数拒绝：与统计台账同一口径。
 #[tokio::test]
 async fn window_and_limit_are_clamped() {
     let h = harness();
@@ -379,7 +507,7 @@ async fn window_and_limit_are_clamped() {
     assert_eq!(body["error"]["code"], json!("MCP_FILTER_UNSUPPORTED"));
 }
 
-/// 管理台自己的调用（`surface="admin"`）不得进入候选：否则看板刷新两次就把自己刷成热点。
+/// 管理台自己的调用（`surface="admin"`）不得进入候选。
 #[tokio::test]
 async fn platform_surface_events_are_excluded() {
     let h = harness();

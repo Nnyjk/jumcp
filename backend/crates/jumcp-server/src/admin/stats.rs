@@ -1,4 +1,4 @@
-use super::scoring::CallFact;
+use super::scoring::{CallFact, CandidateKey, CoverageInput, Family};
 use super::*;
 
 /// 统计窗口默认/上限（天）：越界夹紧而不是报错。
@@ -480,23 +480,24 @@ pub(super) async fn tool_stats(
     })))
 }
 
-/// 候选聚合键：族 + 对象 + 上游归属；候选排名与"最近一次调用证据"共用同一把键。
-type CandidateKey = (super::scoring::Family, String, String, String);
+/// 候选证据索引：与事实抽取同一趟完成，只为最终入选的候选复制原文，避免整窗克隆。
+struct FactEvidenceIndex {
+    latest: HashMap<CandidateKey, usize>,
+    latest_ok: HashMap<CandidateKey, usize>,
+    latest_ok_by_shape: HashMap<(CandidateKey, String), (usize, String)>,
+}
 
 /// 一次调用事实化：缺上游归属的事件跳过，同一次调用命中多张表则逐表各记一条。
 ///
 /// 为什么不给缺 `upstream_id`/`upstream_tool` 的事件补默认值：`tool_call` 里同时有内置工具
 /// 与模板（两者都没有上游），编一个上游出来会让候选表出现不存在的接口，审计 agent 照着提
-/// 定制 tool 会直接落空。JOIN 一拍多表时逐表记录是对的——同一次收紧对每张表都是证据。
-///
-/// 令牌身份取 `actor.token_id`，缺省退回 `actor.id`：前者是精确令牌，后者是 agent 身份，
-/// 同一身份换令牌仍算"同一方在反复调参"，而不同身份访问同一对象才是规则三要的广度证据。
-///
-/// 第二个返回值把候选键映射到**窗口内最近一次调用**的观测下标：与事实抽取同一趟完成，
-/// 避免为了补证据再把整窗 SQL 解析一遍；只有入选候选才会按下标取入参原文。
-fn call_facts(list: &[CallObservation]) -> (Vec<CallFact>, HashMap<CandidateKey, usize>) {
+/// 定制 tool 会直接落空。JOIN 一拍多表时逐表记录是对的——同一次查询对每张表都是证据。
+fn call_facts(list: &[CallObservation]) -> (Vec<CallFact>, FactEvidenceIndex) {
     let mut out: Vec<CallFact> = Vec::new();
     let mut latest: HashMap<CandidateKey, usize> = HashMap::new();
+    let mut latest_ok: HashMap<CandidateKey, usize> = HashMap::new();
+    let mut latest_ok_by_shape: HashMap<(CandidateKey, String), (usize, String)> = HashMap::new();
+
     for (index, o) in list.iter().enumerate() {
         let (Some(upstream_id), Some(upstream_tool)) = (&o.upstream_id, &o.upstream_tool) else {
             continue;
@@ -516,22 +517,39 @@ fn call_facts(list: &[CallObservation]) -> (Vec<CallFact>, HashMap<CandidateKey,
         let ok = matches!(o.outcome.as_str(), "ok" | "summary");
         let mut subjects = super::scoring::subjects(&o.arguments);
         if subjects.is_empty() {
-            subjects.push((
-                super::scoring::Family::Tool,
-                format!("{upstream_id}/{upstream_tool}"),
-            ));
+            subjects.push((Family::Tool, format!("{upstream_id}/{upstream_tool}")));
         }
+        let sql_shape = crate::preflight::sql_argument(&o.arguments)
+            .map(crate::preflight::sql_shape)
+            .filter(|s| !s.is_empty());
+        let shape_hash = sql_shape
+            .as_deref()
+            .map(|s| jumcp_core::canonical::sha256_hex(s)[..16].to_string());
+        let args_hash =
+            jumcp_core::canonical::sha256_hex(&jumcp_core::canonical::canonical_json(&o.arguments))
+                [..16]
+                .to_string();
+
         for (family, subject) in subjects {
-            // 观测按时间升序扫描，后写覆盖前写即得最近一次；失败调用同样保留。
-            latest.insert(
-                (
-                    family,
-                    subject.clone(),
-                    upstream_id.clone(),
-                    upstream_tool.clone(),
-                ),
-                index,
+            let key: CandidateKey = (
+                family,
+                subject.clone(),
+                upstream_id.clone(),
+                upstream_tool.clone(),
             );
+            // 观测按时间升序扫描，后写覆盖前写即得最近一次；失败调用同样保留。
+            latest.insert(key.clone(), index);
+            let item_shape_hash = if family == Family::Sql {
+                shape_hash.clone()
+            } else {
+                None
+            };
+            if ok {
+                latest_ok.insert(key.clone(), index);
+                if let (Some(h), Some(shape_text)) = (&item_shape_hash, &sql_shape) {
+                    latest_ok_by_shape.insert((key, h.clone()), (index, shape_text.clone()));
+                }
+            }
             out.push(CallFact {
                 token: token.to_string(),
                 subject,
@@ -540,10 +558,93 @@ fn call_facts(list: &[CallObservation]) -> (Vec<CallFact>, HashMap<CandidateKey,
                 upstream_tool: upstream_tool.clone(),
                 ok,
                 ts: ts.timestamp(),
+                elapsed_ms: o.elapsed_ms,
+                response_tokens: o.tokens,
+                shape_hash: item_shape_hash,
+                args_hash: args_hash.clone(),
             });
         }
     }
-    (out, latest)
+    (
+        out,
+        FactEvidenceIndex {
+            latest,
+            latest_ok,
+            latest_ok_by_shape,
+        },
+    )
+}
+
+/// 对照注册表模板与窗口内 `template_run` 次数，构建各候选对象的已固化覆盖映射。
+fn build_coverage_map(
+    store: Option<&CapabilityStore>,
+    log: &AuditLog,
+    from_iso: &str,
+) -> Result<(HashMap<CandidateKey, CoverageInput>, bool), McpError> {
+    let Some(store) = store else {
+        return Ok((HashMap::new(), false));
+    };
+    let records = store.all()?;
+    let templates: Vec<&CapabilityRecord> = records
+        .iter()
+        .filter(|r| r.kind == "template" && r.status != "deprecated")
+        .collect();
+    if templates.is_empty() {
+        return Ok((HashMap::new(), false));
+    }
+    let (template_runs, truncated) = scan_in_window(log, "template_run", from_iso)?;
+    let mut calls_by_template: HashMap<String, usize> = HashMap::new();
+    for obs in template_runs {
+        if matches!(obs.outcome.as_str(), "ok" | "summary") {
+            *calls_by_template.entry(obs.id).or_default() += 1;
+        }
+    }
+
+    let mut out: HashMap<CandidateKey, CoverageInput> = HashMap::new();
+    for rec in templates {
+        let def_root = rec.definition.get("template").unwrap_or(&rec.definition);
+        let Some(target) = def_root.get("target") else {
+            continue;
+        };
+        let (Some(upstream), Some(tool)) = (
+            target.get("upstream").and_then(Value::as_str),
+            target.get("tool").and_then(Value::as_str),
+        ) else {
+            continue;
+        };
+        let mut tables: HashSet<String> = HashSet::new();
+        if let Some(sql) = def_root.get("sql").and_then(Value::as_str) {
+            tables.extend(crate::preflight::table_refs(sql));
+        }
+        if let Some(variants) = def_root.get("variants").and_then(Value::as_array) {
+            for v in variants {
+                if let Some(sql) = v.get("sql").and_then(Value::as_str) {
+                    tables.extend(crate::preflight::table_refs(sql));
+                }
+            }
+        }
+        let tpl_calls = calls_by_template
+            .get(&rec.capability_id)
+            .copied()
+            .unwrap_or(0);
+        for table in tables {
+            let key = (Family::Sql, table, upstream.to_string(), tool.to_string());
+            let entry = out.entry(key).or_default();
+            if rec.status == "published" {
+                if !entry.published_templates.contains(&rec.capability_id) {
+                    entry.published_templates.push(rec.capability_id.clone());
+                    entry.published_calls += tpl_calls;
+                }
+            } else if !entry.draft_templates.contains(&rec.capability_id) {
+                entry.draft_templates.push(rec.capability_id.clone());
+            }
+        }
+    }
+    for entry in out.values_mut() {
+        entry.published_templates.sort();
+        entry.draft_templates.sort();
+    }
+    Ok((out, truncated))
 }
 
 fn candidate_json(candidate: &super::scoring::Candidate, evidence: Option<&CallEvidence>) -> Value {
@@ -553,54 +654,81 @@ fn candidate_json(candidate: &super::scoring::Candidate, evidence: Option<&CallE
         "upstream_id": candidate.upstream_id,
         "upstream_tool": candidate.upstream_tool,
         "score": round_to(candidate.score, 2),
+        "tier": candidate.tier.as_str(),
+        "actionable": candidate.actionable,
         "calls": candidate.calls,
+        "ok_calls": candidate.ok_calls,
+        "active_days": candidate.active_days,
         "longest_segment": candidate.longest_segment,
         "refined_calls": candidate.refined_calls,
         "failures": candidate.failures,
+        "converged_retries": candidate.converged_retries,
         "distinct_tokens": candidate.distinct_tokens,
+        "dominant_shape_ratio": candidate.dominant_shape_ratio.map(|r| round_to(r, 4)),
+        "dominant_shape": evidence.and_then(|e| e.dominant_shape.clone()),
+        "distinct_variants": candidate.distinct_variants,
+        "avg_elapsed_ms": candidate.avg_elapsed_ms.map(|v| round_to(v, 1)),
+        "avg_response_tokens": candidate.avg_response_tokens.map(|v| round_to(v, 1)),
+        "breakdown": {
+            "recurrence": round_to(candidate.breakdown.recurrence, 2),
+            "refinement": round_to(candidate.breakdown.refinement, 2),
+            "templateability": round_to(candidate.breakdown.templateability, 2),
+            "cost": round_to(candidate.breakdown.cost, 2),
+            "breadth": round_to(candidate.breakdown.breadth, 2),
+            "reliability_penalty": round_to(candidate.breakdown.reliability_penalty, 2),
+            "coverage_adjustment": round_to(candidate.breakdown.coverage_adjustment, 2)
+        },
+        "signals": candidate.signals,
+        "coverage": {
+            "status": candidate.coverage.status.as_str(),
+            "templates": candidate.coverage.templates,
+            "template_calls": candidate.coverage.template_calls
+        },
         "reasons": candidate.reasons,
-        // 最近一次调用的原文：审计 agent 据此直接写模板，不必回查审计流水。
-        "last_call_at": evidence.map(|e| e.ts.clone()),
-        "last_outcome": evidence.map(|e| e.outcome.clone()),
-        "last_arguments": evidence.map(|e| e.arguments.clone()),
+        // 最近一次调用的原文：向后兼容保留。
+        "last_call_at": evidence.map(|e| e.last_ts.clone()),
+        "last_outcome": evidence.map(|e| e.last_outcome.clone()),
+        "last_arguments": evidence.map(|e| e.last_arguments.clone()),
+        // 推荐固化样例：优先取主 SQL 结构下最近一次成功调用的入参，避免拿报错 SQL 预填草案。
+        "sample_arguments": evidence.map(|e| e.sample_arguments.clone()),
     })
 }
 
-/// 候选对象最近一次调用的入参快照：缺证据的字段在响应里是 `null`。
+/// 候选对象的入参证据快照：同时保留最近一次调用与主结构成功样例。
 struct CallEvidence {
-    ts: String,
-    outcome: String,
-    arguments: Value,
+    last_ts: String,
+    last_outcome: String,
+    last_arguments: Value,
+    sample_arguments: Value,
+    dominant_shape: Option<String>,
 }
 
-/// 定制化 tool 候选评分的唯一装配点：窗口扫描 → 事实抽取 → 纯函数打分 → 响应 JSON。
+/// 定制化 tool 候选评分的唯一装配点：窗口扫描 → 事实抽取 → 覆盖态对照 → 纯函数打分 → 响应 JSON。
 ///
 /// HTTP `GET /admin/tools/candidates` 与 MCP `admin_tool_candidates` 共用它：审计 agent 在
-/// 会话里看到的排名必须与看板逐字一致，否则"为什么推荐这个"没法对照。窗口与条数在这里
-/// 夹紧（`window_days` 1..=30、`limit` 1..=200），两个入口因此不会各自漂移。
-///
-/// 只扫 `tool_call`：`template_run` 走的已经是注册表里的固化路径，再推荐"把它固化成 tool"
-/// 是同一件事做两遍。
+/// 会话里看到的排名必须与看板逐字一致，否则"为什么推荐这个"没法对照。
 pub(crate) fn tool_candidates_report(
     log: &AuditLog,
+    store: Option<&CapabilityStore>,
     window_days: i64,
     limit: i64,
 ) -> Result<Value, McpError> {
-    candidates_report(log, window_days, limit, "live")
+    candidates_report(log, store, window_days, limit, "live")
 }
 
-/// 后台静态审计使用的同一份装配，只是把 `source` 标成 `scheduled`：
-/// 排名口径与实时接口完全一致，差别仅在"什么时候扫的审计库"。
+/// 后台静态审计使用的同一份装配，只是把 `source` 标成 `scheduled`。
 pub(crate) fn static_audit_report(
     log: &AuditLog,
+    store: Option<&CapabilityStore>,
     window_days: i64,
     limit: i64,
 ) -> Result<Value, McpError> {
-    candidates_report(log, window_days, limit, "scheduled")
+    candidates_report(log, store, window_days, limit, "scheduled")
 }
 
 fn candidates_report(
     log: &AuditLog,
+    store: Option<&CapabilityStore>,
     window_days: i64,
     limit: i64,
     source: &str,
@@ -611,66 +739,51 @@ fn candidates_report(
     let from_iso = (to - chrono::Duration::days(window_days)).to_rfc3339();
     let to_iso = to.to_rfc3339();
     let (observations, mut truncated) = scan_in_window(log, "tool_call", &from_iso)?;
-    let (facts, latest) = call_facts(&observations);
-    let candidates = super::scoring::score(&facts);
+    let (coverage_map, cov_truncated) = build_coverage_map(store, log, &from_iso)?;
+    truncated |= cov_truncated;
+    let (facts, index) = call_facts(&observations);
+    let candidates = super::scoring::score(&facts, to.timestamp(), &coverage_map);
     if candidates.len() > limit as usize {
         truncated = true;
     }
     let top: Vec<&super::scoring::Candidate> = candidates.iter().take(limit as usize).collect();
-    let wanted: HashSet<CandidateKey> = top
-        .iter()
-        .map(|c| {
-            (
-                c.family,
-                c.subject.clone(),
-                c.upstream_id.clone(),
-                c.upstream_tool.clone(),
-            )
-        })
-        .collect();
-    // 只为入选候选取入参原文：窗口内其余调用的 arguments 不复制进快照。
-    let evidence: HashMap<CandidateKey, CallEvidence> = latest
-        .into_iter()
-        .filter(|(key, _)| wanted.contains(key))
-        .map(|(key, index)| {
-            let o = &observations[index];
-            (
-                key,
-                CallEvidence {
-                    ts: o.ts.clone(),
-                    outcome: o.outcome.clone(),
-                    arguments: o.arguments.clone(),
-                },
-            )
-        })
-        .collect();
     let items: Vec<Value> = top
         .iter()
         .map(|candidate| {
-            let key = (
+            let key: CandidateKey = (
                 candidate.family,
                 candidate.subject.clone(),
                 candidate.upstream_id.clone(),
                 candidate.upstream_tool.clone(),
             );
-            candidate_json(candidate, evidence.get(&key))
+            let evidence = index.latest.get(&key).map(|&last_idx| {
+                let last_obs = &observations[last_idx];
+                let (sample_idx, dominant_shape) = candidate
+                    .dominant_shape_hash
+                    .as_ref()
+                    .and_then(|hash| index.latest_ok_by_shape.get(&(key.clone(), hash.clone())))
+                    .map(|(idx, shape)| (*idx, Some(shape.clone())))
+                    .unwrap_or_else(|| {
+                        let ok_idx = index.latest_ok.get(&key).copied().unwrap_or(last_idx);
+                        (ok_idx, None)
+                    });
+                CallEvidence {
+                    last_ts: last_obs.ts.clone(),
+                    last_outcome: last_obs.outcome.clone(),
+                    last_arguments: last_obs.arguments.clone(),
+                    sample_arguments: observations[sample_idx].arguments.clone(),
+                    dominant_shape,
+                }
+            });
+            candidate_json(candidate, evidence.as_ref())
         })
         .collect();
     Ok(json!({
-        // 数据来源：`scheduled` 是进程内定时任务产出的快照，`live` 是本次调用现扫的审计。
         "source": source,
         "generated_at": to_iso,
-        // 扫描规模随结果回显：静态审计快照是否"看得够全"一眼可判。
         "scanned_calls": observations.len(),
         "window": {"days": window_days, "from": from_iso, "to": to_iso},
-        // 权重随结果回显：分数是加权和，不给系数就没法解释"为什么它是 9 分"。
-        "weights": {
-            "segment_gap_seconds": super::scoring::SEGMENT_GAP_SECONDS,
-            "refine_step": super::scoring::REFINE_STEP,
-            "failure_penalty": super::scoring::FAILURE_PENALTY,
-            "multi_token_bonus": super::scoring::MULTI_TOKEN_BONUS,
-            "multi_token_cap": super::scoring::MULTI_TOKEN_CAP
-        },
+        "weights": super::scoring::weights_json(),
         "truncated": truncated,
         "candidates": items
     }))
@@ -720,7 +833,7 @@ pub(super) async fn tool_candidates(
         )));
     };
     Ok(Json(
-        tool_candidates_report(&log, window_days, limit).map_err(|e| {
+        tool_candidates_report(&log, Some(&state.store), window_days, limit).map_err(|e| {
             reject(
                 &state,
                 &actor,
