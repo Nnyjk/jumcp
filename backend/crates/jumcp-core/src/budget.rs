@@ -178,7 +178,18 @@ impl BudgetLedger {
         budget: i64,
         policy: OverflowPolicy,
     ) -> Result<BudgetCheckResult, McpError> {
-        let limit = self.caps.resident_limit.min(budget);
+        self.check_resident_with_limit(resident_tokens, budget, self.caps.resident_limit, policy)
+    }
+
+    /// 同 [`Self::check_resident`]，但常驻上限由调用方传入（管理台可运行期覆盖）。
+    pub fn check_resident_with_limit(
+        &self,
+        resident_tokens: i64,
+        budget: i64,
+        resident_limit: i64,
+        policy: OverflowPolicy,
+    ) -> Result<BudgetCheckResult, McpError> {
+        let limit = resident_limit.min(budget);
         if resident_tokens <= limit {
             return Ok(BudgetCheckResult::ok(false));
         }

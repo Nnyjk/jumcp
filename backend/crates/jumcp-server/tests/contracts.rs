@@ -130,6 +130,18 @@ async fn resident_budget_fail_blocks_tools_list_with_policy_decision() {
 }
 
 #[tokio::test]
+async fn resident_limit_setting_caps_tools_list() {
+    let audit = Arc::new(AuditLog::open(":memory:").expect("in-memory audit"));
+    let mut s = settings("fail");
+    s.resident_limit = 1;
+    let server = McpServer::new(Service::new(s).with_audit(audit));
+    let resp = server
+        .handle(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}))
+        .await;
+    assert_eq!(err_code(&resp), "MCP_BUDGET_EXCEEDED");
+}
+
+#[tokio::test]
 async fn resident_budget_truncate_drops_capability_tools() {
     let caps = BudgetCaps {
         resident_limit: 1,

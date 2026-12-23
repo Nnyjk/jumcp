@@ -22,6 +22,7 @@ const UpstreamsPage = lazy(() => import('./pages/upstreams'))
 const UpstreamDetailPage = lazy(() => import('./pages/upstreams/detail'))
 const CapabilityDossierPage = lazy(() => import('./pages/capability-dossier'))
 const LoopPage = lazy(() => import('./pages/loop'))
+const SettingsPage = lazy(() => import('./pages/settings'))
 const TokenVisibilityPage = lazy(() => import('./pages/tokens/visibility'))
 
 interface PageMeta extends NavEntry {
@@ -45,6 +46,7 @@ const NAV_ITEMS: PageMeta[] = [
   { to: '/tokens', label: '访问令牌', icon: 'key', title: '访问令牌' },
   // 审核队列是审计页的一个页签，侧栏只保留审计一个入口：两个导航项指向同一路由只会互相干扰。
   { to: '/audit', label: '审计', icon: 'audit', title: '审计' },
+  { to: '/settings', label: '系统设置', icon: 'settings', title: '系统设置' },
   { to: '/admins', label: '账户管理', icon: 'account', title: '账户管理' },
 ]
 
@@ -198,6 +200,7 @@ function AdminShell() {
               <Route path="/tokens/:id/visibility" element={<TokenVisibilityPage />} />
               <Route path="/tokens/:id" element={<TokenDetailPage />} />
               <Route path="/audit" element={<AuditPage />} />
+              <Route path="/settings" element={<SettingsPage />} />
               <Route path="/admins" element={<AdminsPage />} />
               <Route path="*" element={<DashboardPage />} />
             </Routes>

@@ -46,6 +46,7 @@ export function routeLabel(path: string): string {
   if (clean === '/tokens') return '访问令牌'
   if (clean === '/upstreams') return 'MCP 接入'
   if (clean === '/audit') return '审计'
+  if (clean === '/settings') return '系统设置'
   if (clean === '/admins') return '账户管理'
   return '工作台'
 }

@@ -349,9 +349,13 @@ JSON-RPC 响应）。`initialize` 响应头里的 `Mcp-Session-Id` 会被记住�
 
 ## 6. 可见性、预算与调用解析
 
-- 生效预算 = `min(客户端声明, 角色 default_budget, tenant_budget_cap)`，再与进程常量
-  （常驻 2000 / schema 3000 / 结果累计 2500）取小；`< 800` 的预算在请求入口直接拒绝。
-  管理台展示的预算就是这一层实际执行的额度。
+- 生效预算 = `min(客户端声明, 角色 default_budget, tenant_budget_cap)`，再与进程上限
+  （常驻 `JUMCP_MCP_RESIDENT_LIMIT` 默认 2000 / schema 3000 / 结果累计 2500）取小；
+  `< 800` 的预算在请求入口直接拒绝。管理台展示的预算就是这一层实际执行的额度。
+  其中 `resident_limit`、`flatten_threshold`、`budget_overflow`、`tenant_budget_cap` 与
+  角色 `default_budget` 可在管理台「系统设置」页（`GET/PUT /admin/settings`）运行期覆盖，
+  覆盖值优先于 env / `config/policy.toml`，留空即回落默认；覆盖存在 registry SQLite 中，
+  每次请求现查，保存后下一次请求即生效（多实例需共用同一 `registry.sqlite3`）。
 - `_meta` 声明的会话 scope 缓存在进程内，但跟随令牌当下授权：令牌组被改小后下一次请求立即
   作废并回落到令牌当前组；重新 `initialize` 且未声明 scope 时同样作废。
 - `tools/list` 与 `search_capabilities` 的可见集合 = 注册表可见能力 ∪ 组内暴露的上游工具。

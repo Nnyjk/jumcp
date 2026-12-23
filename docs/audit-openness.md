@@ -429,6 +429,30 @@ DELETE /admin/groups/{code}
 
 审计：`object_type=group`、`object_id=code`；`changes` 记录 `name` / `priority` / `min_budget` / `roles` 的真实变化（`name` 是展示名），`data.group` 带 `{ code, name, priority, min_budget, roles }`。
 
+### 7.12 运行期系统设置
+
+```
+GET /admin/settings
+PUT /admin/settings
+```
+
+响应固定包含三段：
+
+```
+{ defaults:  { resident_limit, flatten_threshold, budget_overflow, tenant_budget_cap,
+               roles: [{ code, name, default_budget }] },
+  overrides: { resident_limit: number|null, flatten_threshold: number|null,
+               budget_overflow: "fail"|"truncate"|null, tenant_budget_cap: number|null,
+               role_budgets: { [code]: number } },
+  effective: { 同 defaults 形状 } }
+```
+
+- `defaults` 来自环境变量（`JUMCP_MCP_RESIDENT_LIMIT`）与 `config/policy.toml`；`overrides` 存在 registry SQLite 的 `registry_meta.runtime_settings`（JSON），跨实例共用同一 SQLite 即同步；
+- `PUT` body 是完整的 `overrides` 形状（缺省字段/null 表示回落默认，`role_budgets` 缺省或空对象清空）；校验复用启动约束：`resident_limit` 与角色/租户预算 ≥ 800（`MIN_VIABLE_BUDGET`）、`flatten_threshold` ≥ 0、`budget_overflow ∈ {fail, truncate}`、角色必须存在于 `policy.roles`；非法返回 400 `MCP_VALIDATION_ERROR`；
+- 读路径不缓存，每次请求现查 SQLite：保存后下一次 MCP 请求即生效；
+- 覆盖值优先于 env / `policy.toml`；`resident_limit` 决定 `tools/list` 常驻预算上限，`flatten_threshold` 决定目录平铺阈值，`budget_overflow` 决定 schema 超限时的拒绝/截断，`tenant_budget_cap` 与 `role_budgets` 合并进 `effective_policy`；
+- 写 `admin_change`：`object_type="settings"`、`object_id="runtime"`、`action="settings_update"`，`changes` 记录字段前后值。
+
 ## 8. 发布与可见性是两步
 
 1. `POST /admin/capabilities/{id}/publish`：`review → published`，必须带外部审批单号 `approval_id`；批准人取当前 token 派生身份并记入 `approval.approved_by`（`source="external"`、`verified=false`）。MCP 侧对应 `admin_publish_capability`：admin agent 自审发布，`source="agent"`、`verified=true`，可同一次调用顺带设置可见性；它同样要求能力处于提审态（`draft` 会先由服务端提审，`deprecated` 直接拒绝），且不能改定义。

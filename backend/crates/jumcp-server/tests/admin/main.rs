@@ -16,5 +16,6 @@ mod groups;
 mod review;
 mod routes;
 mod session;
+mod settings;
 mod stats;
 mod writes;
