@@ -87,8 +87,14 @@ impl McpServer {
                     .get("isError")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                let content = result
+                    .get("content")
+                    .cloned()
+                    .unwrap_or_else(|| json!(result));
+                let response_tokens = estimate_tokens(&content);
                 data["outcome"] = json!(if is_error { "error" } else { "ok" });
                 data["definition_hash"] = json!(definition_hash);
+                data["tokens"] = json!(response_tokens);
                 let mut payload =
                     audit_base("tool", name, "call", if is_error { "error" } else { "ok" });
                 if is_error {
@@ -102,10 +108,6 @@ impl McpServer {
                 {
                     return Some(err_tool(id, &e));
                 }
-                let content = result
-                    .get("content")
-                    .cloned()
-                    .unwrap_or_else(|| json!(result));
                 Some(ok(id, json!({"content": content, "isError": is_error})))
             }
             Err(failure) => {

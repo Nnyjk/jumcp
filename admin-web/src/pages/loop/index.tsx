@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
@@ -20,7 +20,16 @@ import { ACTION_LABEL, APPROVAL_SOURCE_LABEL, TOOL_OUTCOME_LABEL } from '../../l
 import { paths } from '../../navigation'
 import { noticeFromError, type Notice } from '../../notice'
 import { CreateCapabilityForm, type CapabilityPreset } from '../tools/CreateCapabilityForm'
-import { presetFromCandidate, CANDIDATE_FAMILY_LABEL } from './candidatePreset'
+import {
+  BREAKDOWN_LABEL,
+  CANDIDATE_FAMILY_LABEL,
+  CANDIDATE_SIGNAL_LABEL,
+  CANDIDATE_TIER_LABEL,
+  CANDIDATE_TIER_TONE,
+  COVERAGE_STATUS_LABEL,
+  COVERAGE_STATUS_TONE,
+  presetFromCandidate,
+} from './candidatePreset'
 import '../../styles/loop.css'
 
 const WINDOW_OPTIONS = [1, 7, 30] as const
@@ -37,14 +46,21 @@ function candidateKey(candidate: ToolCandidate): string {
   return `${candidate.family}:${candidate.subject}:${candidate.upstream_id}:${candidate.upstream_tool}`
 }
 
+function formatSigned(value: number): string {
+  if (value > 0) return `+${value.toFixed(2)}`
+  return value.toFixed(2)
+}
+
 /**
  * 治理闭环：把"审计发现候选 → 固化成草案 → 提交/自审 → 发布后再次调用"收在一屏。
- * 候选排名只读后端 `/admin/tools/candidates`，不在前端重算权重；审核与发布状态从既有队列/台账读取。
+ * 候选分数、多维拆解、信号标记与覆盖态全部来自后端 `/admin/tools/candidates`，不在前端重算。
  */
 export default function LoopPage() {
   const [searchParams, setSearchParams] = useSearchParams()
   const queryClient = useQueryClient()
   const days = windowFromParam(searchParams.get('days'))
+  const [onlyActionable, setOnlyActionable] = useState(false)
+  const [hideCoveredActive, setHideCoveredActive] = useState(false)
   const [preset, setPreset] = useState<{ candidate: ToolCandidate; preset: CapabilityPreset } | null>(
     null,
   )
@@ -70,7 +86,19 @@ export default function LoopPage() {
   const queue = queueQuery.data?.items ?? []
   const draftCount = queue.filter((item) => item.status === 'draft').length
   const reviewCount = queue.filter((item) => item.status === 'review').length
-  const candidates = candidatesQuery.data?.candidates ?? []
+  const allCandidates = useMemo(
+    () => candidatesQuery.data?.candidates ?? [],
+    [candidatesQuery.data?.candidates],
+  )
+  const candidates = useMemo(
+    () =>
+      allCandidates.filter((item) => {
+        if (onlyActionable && !item.actionable) return false
+        if (hideCoveredActive && item.coverage.status === 'covered_active') return false
+        return true
+      }),
+    [allCandidates, onlyActionable, hideCoveredActive],
+  )
   const events = eventsQuery.data?.events ?? []
 
   const setDays = (value: number) => {
@@ -93,7 +121,7 @@ export default function LoopPage() {
 
       <Card
         title="治理闭环"
-        subtitle="审计候选 → 固化草案 → 提交审核 → 发布后再调用；候选分数与权重由后端统一计算"
+        subtitle="审计候选 → 固化草案 → 提交审核 → 发布后再调用；多维价值评分与覆盖态由后端统一计算"
         actions={
           <div className="loop-toolbar">
             <label className="loop-window">
@@ -124,7 +152,7 @@ export default function LoopPage() {
         <div className="loop-steps">
           <a className="loop-step" href="#loop-candidates">
             <span className="loop-step-label">① 候选</span>
-            <strong className="loop-step-value">{candidates.length}</strong>
+            <strong className="loop-step-value">{allCandidates.length}</strong>
             <span className="loop-step-hint">
               {candidatesQuery.data === undefined
                 ? '正在扫描'
@@ -162,17 +190,40 @@ export default function LoopPage() {
                 )}`
           }
           actions={
-            candidatesQuery.data?.truncated === true ? (
-              <Badge tone="warning">结果已截断</Badge>
-            ) : undefined
+            <div className="loop-filters">
+              <label className="loop-filter-check">
+                <input
+                  type="checkbox"
+                  checked={onlyActionable}
+                  onChange={(event) => setOnlyActionable(event.target.checked)}
+                />
+                <span>仅可固化 SQL</span>
+              </label>
+              <label className="loop-filter-check">
+                <input
+                  type="checkbox"
+                  checked={hideCoveredActive}
+                  onChange={(event) => setHideCoveredActive(event.target.checked)}
+                />
+                <span>隐藏已活跃覆盖</span>
+              </label>
+              {candidatesQuery.data?.truncated === true && (
+                <Badge tone="warning">结果已截断</Badge>
+              )}
+            </div>
           }
         >
           <div id="loop-candidates">
             {candidatesQuery.isPending && <LoadingState rows={4} label="正在计算候选" />}
             {candidatesQuery.isError && <ErrorState error={candidatesQuery.error} />}
-            {candidatesQuery.data !== undefined && candidates.length === 0 && (
+            {candidatesQuery.data !== undefined && allCandidates.length === 0 && (
               <EmptyState hint="窗口内没有正分候选。可以先通过 MCP 调用工具，或放宽候选窗口后重试。" />
             )}
+            {candidatesQuery.data !== undefined &&
+              allCandidates.length > 0 &&
+              candidates.length === 0 && (
+                <EmptyState hint="当前筛选条件下没有候选，可取消勾选过滤项查看全部。" />
+              )}
             {candidates.length > 0 && (
               <div className="loop-candidate-list">
                 {candidates.map((candidate) => (
@@ -183,11 +234,22 @@ export default function LoopPage() {
                         <Badge tone="neutral" title={candidate.family}>
                           {CANDIDATE_FAMILY_LABEL[candidate.family]}
                         </Badge>
-                        <Badge tone="accent" title="加权评分">
+                        <Badge tone={CANDIDATE_TIER_TONE[candidate.tier]} title={candidate.tier}>
+                          {CANDIDATE_TIER_LABEL[candidate.tier]}
+                        </Badge>
+                        <Badge tone="accent" title="多维加权评分">
                           {candidate.score.toFixed(2)} 分
                         </Badge>
+                        {candidate.coverage.status !== 'uncovered' && (
+                          <Badge
+                            tone={COVERAGE_STATUS_TONE[candidate.coverage.status]}
+                            title={candidate.coverage.status}
+                          >
+                            {COVERAGE_STATUS_LABEL[candidate.coverage.status]}
+                          </Badge>
+                        )}
                       </div>
-                      {candidate.family === 'sql' ? (
+                      {candidate.actionable ? (
                         <button
                           type="button"
                           className="btn btn-primary btn-sm"
@@ -206,6 +268,17 @@ export default function LoopPage() {
                         </span>
                       )}
                     </div>
+
+                    {candidate.signals.length > 0 && (
+                      <div className="loop-signals">
+                        {candidate.signals.map((signal) => (
+                          <span className="loop-signal" key={signal} title={signal}>
+                            {CANDIDATE_SIGNAL_LABEL[signal] ?? signal}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+
                     <div className="loop-candidate-meta">
                       <span>
                         上游{' '}
@@ -216,9 +289,27 @@ export default function LoopPage() {
                       <span>
                         工具 <code>{candidate.upstream_tool}</code>
                       </span>
-                      <span>{candidate.calls} 次调用</span>
-                      <span>最长连续 {candidate.longest_segment}</span>
-                      <span>失败 {candidate.failures}</span>
+                      <span>
+                        成功 {candidate.ok_calls}/{candidate.calls}
+                      </span>
+                      <span>活跃 {candidate.active_days} 天</span>
+                      {candidate.dominant_shape_ratio !== null && (
+                        <span>
+                          主结构 {Math.round(candidate.dominant_shape_ratio * 100)}%
+                          {candidate.distinct_variants > 0
+                            ? ` · ${candidate.distinct_variants} 组参数`
+                            : ''}
+                        </span>
+                      )}
+                      {candidate.converged_retries > 0 && (
+                        <span>试错收敛 {candidate.converged_retries}</span>
+                      )}
+                      {candidate.avg_elapsed_ms !== null && (
+                        <span>均值 {Math.round(candidate.avg_elapsed_ms)}ms</span>
+                      )}
+                      {candidate.avg_response_tokens !== null && (
+                        <span>响应 {Math.round(candidate.avg_response_tokens)} tok</span>
+                      )}
                       <span>令牌 {candidate.distinct_tokens}</span>
                       <span>
                         最近{' '}
@@ -231,6 +322,23 @@ export default function LoopPage() {
                             }`}
                       </span>
                     </div>
+
+                    {candidate.coverage.templates.length > 0 && (
+                      <div className="loop-coverage-links">
+                        <span>关联模板：</span>
+                        {candidate.coverage.templates.map((tplId) => (
+                          <AuditObjectLink key={tplId} type="capability" id={tplId}>
+                            {tplId}
+                          </AuditObjectLink>
+                        ))}
+                        {candidate.coverage.status !== 'draft_exists' && (
+                          <span className="loop-coverage-calls">
+                            （窗口内模板调用 {candidate.coverage.template_calls} 次）
+                          </span>
+                        )}
+                      </div>
+                    )}
+
                     {candidate.reasons.length > 0 && (
                       <ul className="loop-reasons">
                         {candidate.reasons.map((reason) => (
@@ -238,12 +346,38 @@ export default function LoopPage() {
                         ))}
                       </ul>
                     )}
-                    {candidate.last_arguments !== null && (
-                      <details className="loop-evidence">
-                        <summary>最近一次入参</summary>
-                        <pre>{JSON.stringify(candidate.last_arguments, null, 2)}</pre>
-                      </details>
-                    )}
+
+                    <details className="loop-evidence">
+                      <summary>评分拆解与推荐样例</summary>
+                      <div className="loop-breakdown">
+                        {BREAKDOWN_LABEL.map(({ key, label }) => (
+                          <span className="loop-breakdown-item" key={key}>
+                            <span>{label}</span>
+                            <strong className="mono">{formatSigned(candidate.breakdown[key])}</strong>
+                          </span>
+                        ))}
+                      </div>
+                      {candidate.dominant_shape !== null && (
+                        <div className="loop-evidence-block">
+                          <div className="loop-evidence-label">主 SQL 结构骨架</div>
+                          <pre>{candidate.dominant_shape}</pre>
+                        </div>
+                      )}
+                      {candidate.sample_arguments !== null && (
+                        <div className="loop-evidence-block">
+                          <div className="loop-evidence-label">推荐固化入参（主结构成功样例）</div>
+                          <pre>{JSON.stringify(candidate.sample_arguments, null, 2)}</pre>
+                        </div>
+                      )}
+                      {candidate.last_arguments !== null &&
+                        JSON.stringify(candidate.last_arguments) !==
+                          JSON.stringify(candidate.sample_arguments) && (
+                          <div className="loop-evidence-block">
+                            <div className="loop-evidence-label">最近一次调用入参</div>
+                            <pre>{JSON.stringify(candidate.last_arguments, null, 2)}</pre>
+                          </div>
+                        )}
+                    </details>
                   </article>
                 ))}
               </div>
@@ -314,7 +448,7 @@ export default function LoopPage() {
         <Modal
           size="lg"
           title="从候选固化草案"
-          subtitle="组与参数需人工确认；创建后进入草稿，可在能力档案中提交审核或由 admin agent 自审发布"
+          subtitle="已优先填入主结构成功 SQL 样例；组与参数需人工确认，创建后进入草稿可提审或由 admin agent 自审发布"
           onClose={() => setPreset(null)}
         >
           <CreateCapabilityForm
@@ -324,6 +458,7 @@ export default function LoopPage() {
               setPreset(null)
               void queryClient.invalidateQueries({ queryKey: ['review-queue'] })
               void queryClient.invalidateQueries({ queryKey: ['capabilities'] })
+              void queryClient.invalidateQueries({ queryKey: ['tool-candidates'] })
               setNotice({
                 severity: 'success',
                 title: '候选已固化为草案',

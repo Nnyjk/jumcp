@@ -53,13 +53,13 @@ pub fn tool_definitions() -> Vec<Value> {
     vec![
         tool(
             "search_capabilities",
-            "统一检索入口：返回候选列表，不含完整 schema",
+            "统一检索入口（细粒度中英文/标识符拆分 + BM25F 相关性排序）：支持业务词、表名、标签与参数名，返回候选摘要列表，不含完整 schema",
             json!({"type":"object","properties":{
-                "query":{"type":"string"},
+                "query":{"type":"string","description":"检索关键词或短语（支持中文短语、英文标识、表名、标签或参数名，系统会自动拆词并按相关性排序）"},
                 "kind":{"type":"string"},
                 "group":{"type":"string"},
                 "category":{"type":"string","description":"分类过滤：basic|analysis|admin|custom"},
-                "limit":{"type":"integer"}
+                "limit":{"type":"integer","description":"返回条数（默认 8，上限 50）"}
             },"required":["query"]}),
         ),
         tool(

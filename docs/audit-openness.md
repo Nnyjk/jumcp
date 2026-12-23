@@ -250,42 +250,49 @@ cookie 身份的非 GET 请求还要求同源 `Origin`/`Referer`，否则 403 `M
 
 ### 7.5.1 `GET /admin/tools/candidates?window_days=&limit=`
 
-定制化 tool 候选加权评分：把窗口内的 `tool_call` 流水按**调用对象**（SQL 表 / 文件路径 /
-接口 `host+path` / 上游工具名）聚合成排名，分数越高越值得固化成定制 tool。
+定制化 tool 候选多维度价值评分：把窗口内的 `tool_call` 流水按**调用对象**（SQL 表 / 文件路径 /
+接口 `host+path` / 上游工具名）聚合，并对照注册表模板与窗口内 `template_run` 调用量，输出按价值分降序的排名与结构化信号标记。
 
 进程内还有一个**静态审计**定时任务（仅 HTTP 模式；`JUMCP_STATIC_AUDIT_INTERVAL_SECS`，默认 300 秒，0 关闭）：
 按固定窗口 7 天、前 20 名预计算同一份报告并缓存在内存。MCP 内置工具 `admin_tool_candidates`
-**不传参时直接返回该快照**（`source=scheduled`），审计 agent 一次调用即可拿到排名与最近一次
-调用原文，不必再回查审计流水；传 `window_days` / `limit` 时按参数实时重算（`source=live`）。
-HTTP 端点始终实时计算，两边共用 `candidates_report`，同一窗口必得同一顺序。
+**不传参时直接返回该快照**（`source=scheduled`），审计 agent 一次调用即可拿到排名、多维拆解与推荐样例入参；
+传 `window_days` / `limit` 时按参数实时重算（`source=live`）。HTTP 端点始终实时计算，两边共用 `candidates_report`，同一窗口必得同一顺序。
 
 ```
 { source: "live"|"scheduled",
   generated_at, scanned_calls,
   window:{days,from,to},
-  weights:{segment_gap_seconds,refine_step,failure_penalty,multi_token_bonus,multi_token_cap},
+  weights:{...},
   truncated,
   candidates:[{
-    subject, family, upstream_id, upstream_tool, score, calls,
-    longest_segment, refined_calls, failures, distinct_tokens, reasons:[…],
-    last_call_at, last_outcome, last_arguments }] }
+    subject, family, upstream_id, upstream_tool, score, tier, actionable,
+    calls, ok_calls, active_days, longest_segment, refined_calls,
+    failures, converged_retries, distinct_tokens,
+    dominant_shape_ratio, dominant_shape, distinct_variants,
+    avg_elapsed_ms, avg_response_tokens,
+    breakdown:{recurrence,refinement,templateability,cost,breadth,
+               reliability_penalty,coverage_adjustment},
+    signals:[…],
+    coverage:{status,templates:[…],template_calls},
+    reasons:[…],
+    last_call_at, last_outcome, last_arguments, sample_arguments }] }
 ```
 
 - `source`：`scheduled` 为后台静态审计快照，`live` 为本次调用现扫；`generated_at` 是报告生成时刻。
 - `scanned_calls`：窗口内扫到的 `tool_call` 条数（含不入候选的内置工具调用），用于判断快照覆盖面。
-- `family`：`sql` / `file` / `http` / `tool`（认不出对象参数时退到上游工具本身）。
-- 四条加权规则：同令牌对同一对象的**连续收紧**（相邻调用间隔 ≤ `segment_gap_seconds` 视为一段，
-  段内第 ⌈n/2⌉ 次之后逐次递增 `k × refine_step`）、**失败**每次 `-failure_penalty`、
-  同对象被**多令牌**访问 `min((t-1) × multi_token_bonus, multi_token_cap)`。权重随响应回显：
-  分数是加权和，不给系数就无法解释"为什么它是 9 分"。
-- 「条件收紧」按**短间隔重复调用同一对象**推断，不解析语句结构：`tool_call` 审计只留入参，
-  无法可靠判定后一次查询的范围是否更窄（先放宽再收窄同样常见），按结构判定会漏掉真实调参。
-- `last_call_at` / `last_outcome` / `last_arguments`：该对象在窗口内最近一次调用的时间、结果与原文
-  入参（JOIN 一拍多表的候选取同一条事件）；失败调用同样保留，不会被成功记录覆盖成"看起来没问题"。
-- 分数 ≤ 0 的对象不出现（"试过但没成气候"不该占 `limit`，更不该冒充候选）；结果按分数降序。
+- `family`：`sql` / `file` / `http` / `tool`（认不出对象参数时退到上游工具本身）；`actionable` 标识当前是否支持一键固化（SQL 为 `true`）。
+- 六维价值模型（权重系数随 `weights` 回显，`breakdown` 给出每项分值）：
+  - `recurrence`：跨自然日复现（`active_days`）与按整小时时间衰减的重复成功频次；
+  - `refinement`：同令牌在 `segment_gap_seconds`（10 分钟）内的连续调参（单段封顶）与段内“先失败后成功收敛”的试错收益（`converged_retries`）；
+  - `templateability`：SQL 族在词法层擦除字面量生成结构骨架（`dominant_shape`），按主结构占比（`dominant_shape_ratio`）与变参数（`distinct_variants`）区分“参数化模板”、“同参缓存”与“随机发散探索”；
+  - `cost`：成功调用平均耗时（`avg_elapsed_ms`）与响应 token（`avg_response_tokens`）带来的缓存与整形收益；
+  - `breadth`：多令牌访问同一对象的封顶广度加分；
+  - `reliability_penalty` / `coverage_adjustment`：未收敛失败扣分；结合注册表模板与窗口内 `template_run` 标注 `uncovered` / `draft_exists` / `covered_bypassed` / `covered_active`，对已稳定复用的对象降权，对已发布但被绕过的对象保留信号提示。
+- `tier`：`high` / `medium` / `low`；`signals` 为机器可读标签集合（`recurring`、`one_off_burst`、`parameterizable`、`cacheable_repeat`、`ad_hoc_diverse`、`trial_and_error_converged`、`multi_token`、`high_latency`、`high_token_cost`、`unconverged`、`draft_exists`、`covered_bypassed`、`covered_active`、`non_sql_manual`）。
+- `last_call_at` / `last_outcome` / `last_arguments` 保留窗口内最近一次调用原文（含失败）；`sample_arguments` 优先取主结构下最近一次**成功**调用的入参，供草案预填与审计 agent 直接生成模板。
+- 从未成功（`ok_calls = 0`）或净分 ≤ 0 的对象不出现；结果按分数降序。
 - `truncated`：窗口扫描命中 50,000 条上限，或候选数超过 `limit`。
 - `window_days` 默认 7、上限 30；`limit` 默认 200、上限 200。
-- 只扫 `tool_call`：`template_run` 已经是固化路径，再推荐"把它固化成 tool"是同一件事做两遍。
 - `reasons` 是分项证据（哪条规则加/减了多少），审计 agent 不必回查原始流水就能解释排名。
 
 ### 7.6 `GET /admin/tools/{id}/calls?window_days=&limit=&offset=`

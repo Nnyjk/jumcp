@@ -544,3 +544,75 @@ async fn endpoint_capability_projection_never_panics_on_missing_schema() {
         "定义自带的 inputSchema 必须原样使用"
     );
 }
+
+/// 细粒度关键词拆分与多字段 BM25F：中文乱序短语、表名、标签、参数名都应在单次检索中命中已发布模板，
+/// 且返回轻量相关性元信息（score/matched_terms/tags）但不泄露完整 schema。
+#[tokio::test]
+async fn search_capabilities_splits_keywords_and_matches_tags_tables_and_params() {
+    let h = harness();
+    h.registry.register(&template_value()).expect("register");
+    h.registry
+        .submit_for_review("order.daily_summary", "alice")
+        .expect("submit");
+    h.registry
+        .publish("order.daily_summary", "ap-pub", "bob")
+        .expect("publish");
+    publish_through_admin_surface(&h, "order.daily_summary", true);
+
+    // 另一条同组但业务不相关的模板，用来验证相关性排序把目标模板排在第一位。
+    let mut other = template_value();
+    other["template_id"] = json!("env_air.site_aqi_daily");
+    other["description"] = json!("按站点查询每日空气质量AQI");
+    other["tags"] = json!(["空气质量", "站点"]);
+    other["sql"] = json!(
+        "SELECT site_id FROM env_air.site_aqi WHERE created_at >= :start_date AND created_at < :end_date"
+    );
+    other["constraints"]["allowed_schemas"] = json!(["env_air"]);
+    h.registry.register(&other).expect("register other");
+    h.registry
+        .submit_for_review("env_air.site_aqi_daily", "alice")
+        .expect("submit other");
+    h.registry
+        .publish("env_air.site_aqi_daily", "ap-pub2", "bob")
+        .expect("publish other");
+    publish_through_admin_surface(&h, "env_air.site_aqi_daily", true);
+
+    for (query, expected_top) in [
+        ("查询 汇总 订单 按日", "order.daily_summary"),
+        ("public.orders", "order.daily_summary"),
+        ("站点 空气质量 日均", "env_air.site_aqi_daily"),
+        ("env_air.site_aqi", "env_air.site_aqi_daily"),
+        ("env_air-site_aqi_daily", "env_air.site_aqi_daily"),
+    ] {
+        let resp = h
+            .server
+            .handle(&json!({
+                "jsonrpc":"2.0","id":9,"method":"tools/call",
+                "params":{"name":"search_capabilities","arguments":{"query":query}}
+            }))
+            .await;
+        let results = resp["result"]["structuredContent"]["results"]
+            .as_array()
+            .expect("results");
+        assert!(!results.is_empty(), "query={query:?} 不应为空");
+        assert_eq!(
+            results[0]["id"],
+            json!(expected_top),
+            "query={query:?} 首条应为 {expected_top}: {results:?}"
+        );
+        assert!(
+            results[0]["score"].as_f64().is_some_and(|s| s > 0.0),
+            "必须返回正相关性分数: {results:?}"
+        );
+        assert!(
+            results[0]["matched_terms"]
+                .as_array()
+                .is_some_and(|m| !m.is_empty()),
+            "必须返回命中的拆分词项: {results:?}"
+        );
+        assert!(
+            results[0].get("params_schema").is_none(),
+            "检索结果仍不得携带完整 params_schema"
+        );
+    }
+}

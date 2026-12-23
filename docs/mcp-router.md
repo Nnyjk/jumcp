@@ -42,7 +42,7 @@
 
 `JUMCP_AGENT_TOKENS` 启动引导导入的身份只取角色 `default_groups`，不再自动补 `basic`（需要 `basic` 时请在角色的 `default_groups` 中显式配置）。
 
-`tools/list` 的每条内置工具带 `category`；`search_capabilities` 支持可选 `category` 过滤；`describe_capability` 与 `/admin/tools/stats` 同样输出 `category`（注册的能力与 `admin_*` 工具归 `analysis`，`admin_audit_queries` 归 `admin`，其余内置工具按 §1 的分类表）。组索引（`list_groups` 与 `tools/list` 的 `groups`）统计包含组内暴露的上游工具（按组暴露矩阵计数，常驻内置工具不计入）。
+`tools/list` 的每条内置工具带 `category`；`search_capabilities` 支持可选 `kind`/`group`/`category` 过滤与细粒度中英文/标识符拆分检索（ASCII 按分隔符、camelCase、字母数字边界拆分，CJK 经 `jieba-rs` 搜索模式切分并对未登录长词补 2-gram），在 `scope` 可见集上覆盖 `id`（兼容 `.` / `-`）、`tags`、SQL 模板引用的表名、`one_line`、`description` 与参数/组元数据做 6 字段加权 BM25F + 覆盖度排序，默认返回 8 条（上限 50），每条含轻量 `score`/`matched_terms`/`tags`（不含完整 schema）；`describe_capability` 与 `/admin/tools/stats` 同样输出 `category`（注册的能力与 `admin_*` 工具归 `analysis`，`admin_audit_queries` 归 `admin`，其余内置工具按 §1 的分类表）。组索引（`list_groups` 与 `tools/list` 的 `groups`）统计包含组内暴露的上游工具（按组暴露矩阵计数，常驻内置工具不计入）。
 ### `db_run_template`：模板执行臂
 
 内置工具里**只有**这一条会碰数据库，也是"从审计提取高频查询 → 注册成模板 → agent 调用"
@@ -404,7 +404,7 @@ TTL 的"假探测"；失败时保留旧工具、只把状态降为 `degraded`。
 ## 8. 审计与脱敏
 
 - 上游调用写 `tool_call`：`object_type="tool"`、`object_id=<暴露名>`、`action="call"`；
-  `data` 含 `upstream_id`、`upstream_tool`、`exposed_tool`、`duration_ms`、`outcome`、
+  `data` 含 `upstream_id`、`upstream_tool`、`exposed_tool`、`duration_ms`、`tokens`（响应内容估算 token，成功路径记录）、`outcome`、
   `definition_hash` 与 `arguments`。`arguments` 按 key 递归脱敏（`authorization` /
   `token` / `password` / `secret` / `api_key` / `apikey` / `cookie` → `***`）。
 - 模板执行写 `template_run`（MCP 面唯一会碰数据源的内置工具，也是 `/admin/tools/stats`

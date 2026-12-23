@@ -31,6 +31,8 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 tower-http = { version = "0.6", features = ["fs"] }
 # ServeDir 只有 Service 实现，调用 static 资源需要 ServiceExt::oneshot。
 tower = { version = "0.5", features = ["util"] }
+# 能力检索的中文细粒度分词：现有依赖无中文分词能力，单一职责收敛于此。
+jieba-rs = "0.12"
 
 [dev-dependencies]
 rusqlite = { version = "0.37", features = ["bundled"] }
