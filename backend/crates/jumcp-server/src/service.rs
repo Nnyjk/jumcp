@@ -55,6 +55,8 @@ pub struct Service {
     pub audit: Option<Arc<AuditLog>>,
     pub scope: Option<EffectiveScope>,
     pub budget: Mutex<BudgetLedger>,
+    /// 账本使用的进程预算上限；管理台覆盖值优先，未覆盖时用它（测试可经 `with_budget_caps` 调小）。
+    budget_caps: BudgetCaps,
     pub templates: Option<Arc<TemplateRegistry>>,
     /// 动态插入的上游 MCP server（`None` = 本进程未启用 router 上游）。
     pub upstreams: Option<Arc<UpstreamManager>>,
@@ -82,7 +84,8 @@ impl Service {
             store: None,
             audit: None,
             scope,
-            budget: Mutex::new(BudgetLedger::new(Some(caps))),
+            budget: Mutex::new(BudgetLedger::new(Some(caps.clone()))),
+            budget_caps: caps,
             templates: None,
             upstreams: None,
             session_id: "default".to_string(),
@@ -149,7 +152,8 @@ impl Service {
         self
     }
     pub fn with_budget_caps(mut self, caps: BudgetCaps) -> Self {
-        self.budget = Mutex::new(BudgetLedger::new(Some(caps)));
+        self.budget = Mutex::new(BudgetLedger::new(Some(caps.clone())));
+        self.budget_caps = caps;
         self
     }
     /// 挂上 router 上游管理器：此后发现面/`tools/call` 会把启用上游的工具一并投影。
@@ -188,7 +192,7 @@ impl Service {
     pub fn effective_resident_limit(&self, overrides: &RuntimeSettings) -> i64 {
         overrides
             .resident_limit
-            .unwrap_or(self.settings.resident_limit)
+            .unwrap_or(self.budget_caps.resident_limit)
     }
 
     pub fn effective_flatten_threshold(&self, overrides: &RuntimeSettings) -> i64 {
