@@ -70,6 +70,8 @@ fn project_builtin(def: &Value, group: &str, category: &str) -> Option<Capabilit
         category: category.into(),
         annotations: None,
         upstream: None,
+        tags: Vec::new(),
+        tables: Vec::new(),
     })
 }
 
@@ -141,6 +143,12 @@ pub fn project_record(rec: &CapabilityRecord) -> Capability {
         category: CATEGORY_ANALYSIS.into(),
         annotations: None,
         upstream: None,
+        tags: extract_tags(&rec.definition),
+        tables: if rec.kind == "template" {
+            extract_template_tables(&rec.definition)
+        } else {
+            Vec::new()
+        },
     }
 }
 
@@ -189,7 +197,51 @@ pub fn project_upstream(
             server_id: upstream.id.clone(),
             tool: tool.name.clone(),
         }),
+        tags: Vec::new(),
+        tables: Vec::new(),
     }
+}
+
+/// 抽取能力标签：`definition.tags` → `definition.template.tags`。
+fn extract_tags(definition: &Value) -> Vec<String> {
+    let raw = definition
+        .get("tags")
+        .or_else(|| definition.get("template").and_then(|t| t.get("tags")))
+        .and_then(Value::as_array);
+    let mut out: Vec<String> = Vec::new();
+    for item in raw.into_iter().flatten() {
+        if let Some(tag) = item.as_str().map(str::trim).filter(|s| !s.is_empty())
+            && !out.iter().any(|existing| existing == tag)
+        {
+            out.push(tag.to_string());
+        }
+    }
+    out
+}
+
+/// 抽取模板 SQL（含变体）引用的表名，供 `search_capabilities` 按表名检索固化模板。
+fn extract_template_tables(definition: &Value) -> Vec<String> {
+    let root = definition.get("template").unwrap_or(definition);
+    let mut out: Vec<String> = Vec::new();
+    if let Some(sql) = root.get("sql").and_then(Value::as_str) {
+        for table in crate::preflight::table_refs(sql) {
+            if !out.contains(&table) {
+                out.push(table);
+            }
+        }
+    }
+    if let Some(variants) = root.get("variants").and_then(Value::as_array) {
+        for v in variants {
+            if let Some(sql) = v.get("sql").and_then(Value::as_str) {
+                for table in crate::preflight::table_refs(sql) {
+                    if !out.contains(&table) {
+                        out.push(table);
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// 说明文案：`definition.description` → `definition.template.description` → 无。

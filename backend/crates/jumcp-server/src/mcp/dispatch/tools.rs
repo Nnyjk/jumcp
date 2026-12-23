@@ -191,7 +191,7 @@ impl McpServer {
                 let limit = args
                     .get("limit")
                     .and_then(|l| l.as_u64())
-                    .unwrap_or(5)
+                    .unwrap_or(8)
                     .min(50) as usize;
                 let hits = {
                     let visible = match self
@@ -222,7 +222,23 @@ impl McpServer {
                 ) {
                     return err_tool(id, &e);
                 }
-                let hits: Vec<Value> = hits.iter().map(|h| json!({"id": h.id, "kind": h.kind, "group": h.group, "category": h.category, "one_line": h.one_line, "param_summary": h.param_summary, "token_cost": h.token_cost})).collect();
+                let hits: Vec<Value> = hits
+                    .iter()
+                    .map(|h| {
+                        json!({
+                            "id": h.id,
+                            "kind": h.kind,
+                            "group": h.group,
+                            "category": h.category,
+                            "one_line": h.one_line,
+                            "param_summary": h.param_summary,
+                            "token_cost": h.token_cost,
+                            "score": h.score,
+                            "matched_terms": h.matched_terms,
+                            "tags": h.tags
+                        })
+                    })
+                    .collect();
                 // 结构化结果必须是对象（`structuredContent` 的规范形状），命中列表挂在 `results`。
                 tool_result(id, json!({"results": hits}), false)
             }

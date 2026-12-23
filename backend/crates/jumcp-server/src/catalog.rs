@@ -49,6 +49,10 @@ pub struct Capability {
     pub annotations: Option<Value>,
     /// 上游来源坐标；非上游能力为 `None`。
     pub upstream: Option<UpstreamSource>,
+    /// 业务标签（模板定义 `tags`）：参与细粒度检索并随搜索结果回显。
+    pub tags: Vec<String>,
+    /// SQL 模板引用的表名（词法抽取）：让 agent 按表名也能检索到已固化模板。
+    pub tables: Vec<String>,
 }
 impl Capability {
     pub fn new(id: &str, kind: &str, group: &str) -> Self {
@@ -67,6 +71,8 @@ impl Capability {
             category: CATEGORY_CUSTOM.into(),
             annotations: None,
             upstream: None,
+            tags: Vec::new(),
+            tables: Vec::new(),
         }
     }
 }
@@ -80,6 +86,11 @@ pub struct CapabilityHit {
     pub one_line: String,
     pub param_summary: String,
     pub token_cost: i64,
+    /// 相关性分值（BM25F + 覆盖度 + 精确加权）；空查询浏览时为 0。
+    pub score: f64,
+    /// 本次查询中被命中的拆分词项，供调用方确认召回依据。
+    pub matched_terms: Vec<String>,
+    pub tags: Vec<String>,
 }
 
 #[derive(Debug, Default)]
@@ -110,6 +121,8 @@ pub fn is_callable(cap: &Capability, scope: &EffectiveScope) -> bool {
 }
 
 /// 在一个已确定的可见集合上检索（不重复做可见性判断）。
+///
+/// 细粒度中英文/标识符拆分与多字段 BM25F 排序见 `crate::search`。
 pub fn search(
     capabilities: &[Capability],
     query: &str,
@@ -118,32 +131,7 @@ pub fn search(
     category: Option<&str>,
     limit: usize,
 ) -> Vec<CapabilityHit> {
-    let q = query.trim().to_lowercase();
-    let mut hits: Vec<&Capability> = capabilities
-        .iter()
-        .filter(|c| {
-            (kind.is_none() || kind == Some(c.kind.as_str()))
-                && (group.is_none() || group == Some(c.group.as_str()))
-                && (category.is_none() || category == Some(c.category.as_str()))
-                && (q.is_empty()
-                    || c.id.to_lowercase().contains(&q)
-                    || c.one_line.to_lowercase().contains(&q)
-                    || c.description.to_lowercase().contains(&q))
-        })
-        .collect();
-    hits.sort_by(|a, b| a.id.cmp(&b.id));
-    hits.truncate(limit);
-    hits.into_iter()
-        .map(|c| CapabilityHit {
-            id: c.id.clone(),
-            kind: c.kind.clone(),
-            group: c.group.clone(),
-            category: c.category.clone(),
-            one_line: c.one_line.clone(),
-            param_summary: schema_summary(&c.params_schema),
-            token_cost: estimate_tokens(&c.params_schema),
-        })
-        .collect()
+    crate::search::search(capabilities, query, kind, group, category, limit)
 }
 
 pub fn find<'a>(capabilities: &'a [Capability], id: &str) -> Option<&'a Capability> {
@@ -168,7 +156,7 @@ pub fn group_counts(capabilities: &[Capability]) -> Vec<Value> {
         .collect()
 }
 
-fn schema_summary(schema: &Value) -> String {
+pub(crate) fn schema_summary(schema: &Value) -> String {
     if let Some(props) = schema.get("properties").and_then(|p| p.as_object()) {
         if props.is_empty() {
             return String::new();
