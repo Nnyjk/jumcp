@@ -20,7 +20,9 @@ mod http;
 pub mod sql;
 
 pub use sql::sql_argument;
-/// 从 SQL 里抽取表引用：候选评分（`admin/scoring`）按表名聚合调用热点。
+/// SQL 结构骨架（擦除字面量）：候选评分据此区分"固定结构反复变参"与"随机探索"。
+pub use sql::sql_shape;
+/// 从 SQL 里抽取表引用：候选评分（`admin/scoring`）与发现面检索按表名聚合/索引。
 pub use sql::table_refs;
 
 /// 拦截族：决定错误码与审计 `surface`，是管理台/告警的聚合维度。

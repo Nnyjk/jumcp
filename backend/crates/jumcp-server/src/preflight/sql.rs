@@ -142,7 +142,7 @@ pub fn check(sql: &str, cfg: &PreflightConfig) -> Result<(), Rejection> {
 
 /// 抽取 SQL 里 `FROM` / `JOIN` 引用的表名（`db.table` 形式保留库前缀，全部小写）。
 ///
-/// 只服务候选评分：把"同一个令牌反复查某张表"归到同一个热点上。因此宁可少取
+/// 只服务候选评分与检索投影：把"同一个令牌反复查某张表"归到同一个热点上。因此宁可少取
 /// （子查询的 `FROM` 由同一次扫描后续命中），也不做 AST 解析——下游只需要稳定的聚合键。
 pub fn table_refs(sql: &str) -> Vec<String> {
     let masked = mask(sql);
@@ -183,6 +183,174 @@ pub fn table_refs(sql: &str) -> Vec<String> {
             break;
         }
         index = cursor.max(index + 1);
+    }
+    out
+}
+
+/// 生成 SQL 结构骨架（Query Shape）：擦除字符串与数字字面量并归一 `IN (...)` 列表。
+///
+/// 用于区分"同结构反复变参（高模板化价值）"与"随机 ad-hoc 探索"：不引入 AST 解析器，
+/// 复用本层同一套词法边界规则（字符串/注释/标识符），确保与表引用抽取口径一致。
+pub fn sql_shape(sql: &str) -> String {
+    let chars: Vec<char> = sql.chars().collect();
+    let mut tokens: Vec<String> = Vec::new();
+    let mut index = 0;
+    while index < chars.len() {
+        let current = chars[index];
+        if current.is_whitespace() {
+            index += 1;
+            continue;
+        }
+        // 单引号字符串字面量 → 占位符 `?`。
+        if current == '\'' {
+            index += 1;
+            while index < chars.len() {
+                let inner = chars[index];
+                if inner == '\\' && index + 1 < chars.len() {
+                    index += 2;
+                    continue;
+                }
+                if inner == '\'' {
+                    if index + 1 < chars.len() && chars[index + 1] == '\'' {
+                        index += 2;
+                        continue;
+                    }
+                    index += 1;
+                    break;
+                }
+                index += 1;
+            }
+            tokens.push("?".to_string());
+            continue;
+        }
+        // 双引号 / 反引号标识符保留原名（小写），避免把不同列名/表名混成同一结构。
+        if matches!(current, '"' | '`') {
+            let quote = current;
+            index += 1;
+            let mut ident = String::new();
+            while index < chars.len() {
+                let inner = chars[index];
+                if inner == quote {
+                    if index + 1 < chars.len() && chars[index + 1] == quote {
+                        ident.push(quote);
+                        index += 2;
+                        continue;
+                    }
+                    index += 1;
+                    break;
+                }
+                ident.push(inner.to_ascii_lowercase());
+                index += 1;
+            }
+            if !ident.is_empty() {
+                tokens.push(ident);
+            }
+            continue;
+        }
+        // 跳过行注释 / 块注释。
+        if current == '-' && chars.get(index + 1) == Some(&'-') {
+            while index < chars.len() && chars[index] != '\n' {
+                index += 1;
+            }
+            continue;
+        }
+        if current == '/' && chars.get(index + 1) == Some(&'*') {
+            index += 2;
+            while index < chars.len() {
+                if chars[index] == '*' && chars.get(index + 1) == Some(&'/') {
+                    index += 2;
+                    break;
+                }
+                index += 1;
+            }
+            continue;
+        }
+        // 数字字面量（含小数/科学计数法）→ `?`；前置一元负号若紧跟操作符/括号也合并进 `?`。
+        if current.is_ascii_digit() {
+            index += 1;
+            while index < chars.len() && chars[index].is_ascii_digit() {
+                index += 1;
+            }
+            if chars.get(index) == Some(&'.')
+                && chars.get(index + 1).is_some_and(char::is_ascii_digit)
+            {
+                index += 1;
+                while index < chars.len() && chars[index].is_ascii_digit() {
+                    index += 1;
+                }
+            }
+            if matches!(chars.get(index), Some('e' | 'E')) {
+                let mut look = index + 1;
+                if matches!(chars.get(look), Some('+' | '-')) {
+                    look += 1;
+                }
+                if chars.get(look).is_some_and(char::is_ascii_digit) {
+                    index = look;
+                    while index < chars.len() && chars[index].is_ascii_digit() {
+                        index += 1;
+                    }
+                }
+            }
+            if tokens.last().map(String::as_str) == Some("-")
+                && tokens.len() >= 2
+                && matches!(
+                    tokens[tokens.len() - 2].as_str(),
+                    "(" | "," | "=" | "<" | ">" | "+" | "-" | "*" | "/" | "where" | "and" | "or"
+                )
+            {
+                tokens.pop();
+            }
+            tokens.push("?".to_string());
+            continue;
+        }
+        if is_word_char(current) {
+            let mut word = String::new();
+            while index < chars.len() && is_word_char(chars[index]) {
+                word.push(chars[index].to_ascii_lowercase());
+                index += 1;
+            }
+            tokens.push(word);
+            continue;
+        }
+        // 结尾分号不影响查询结构，其余标点原样保留。
+        if current != ';' {
+            tokens.push(current.to_string());
+        }
+        index += 1;
+    }
+    collapse_in_lists(&tokens).join(" ")
+}
+
+/// 把 `in ( ? , ? , ... )` 折叠为 `in ( ? )`，防止参数个数不同把同一查询拆成多种结构。
+fn collapse_in_lists(tokens: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(tokens.len());
+    let mut i = 0;
+    while i < tokens.len() {
+        if tokens[i] == "in" && tokens.get(i + 1).map(String::as_str) == Some("(") {
+            let mut j = i + 2;
+            let mut all_placeholders = j < tokens.len();
+            let mut saw_placeholder = false;
+            while j < tokens.len() && tokens[j] != ")" {
+                if tokens[j] == "?" {
+                    saw_placeholder = true;
+                } else if tokens[j] != "," {
+                    all_placeholders = false;
+                    break;
+                }
+                j += 1;
+            }
+            if all_placeholders && saw_placeholder && tokens.get(j).map(String::as_str) == Some(")")
+            {
+                out.push("in".to_string());
+                out.push("(".to_string());
+                out.push("?".to_string());
+                out.push(")".to_string());
+                i = j + 1;
+                continue;
+            }
+        }
+        out.push(tokens[i].clone());
+        i += 1;
     }
     out
 }
@@ -628,6 +796,26 @@ mod tests {
         assert!(
             table_refs("SELECT id FROM t WHERE note = 'from fake'").len() == 1,
             "字面量里的 from 是数据"
+        );
+    }
+
+    /// SQL 结构骨架：只擦除字面量并折叠 IN 列表，保留表名/列名与结构差异。
+    #[test]
+    fn sql_shape_normalizes_literals_and_in_lists() {
+        let a = sql_shape(
+            "SELECT day, count(*) FROM Env_Air.orders WHERE day = '2026-12-01' AND site_id = 10 LIMIT 50;",
+        );
+        let b = sql_shape(
+            "select day, count(*) from env_air.orders where day = '2026-12-02' and site_id = 99 limit 100",
+        );
+        assert_eq!(a, b);
+        assert_eq!(
+            sql_shape("SELECT id FROM t WHERE id IN (1, 2, 3)"),
+            sql_shape("SELECT id FROM t WHERE id IN (10, 20)")
+        );
+        assert_ne!(
+            sql_shape("SELECT id FROM env_air.orders WHERE day = '2026-12-01'"),
+            sql_shape("SELECT count(*) FROM env_air.orders GROUP BY city")
         );
     }
 }

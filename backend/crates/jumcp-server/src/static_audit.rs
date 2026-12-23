@@ -27,8 +27,9 @@ pub async fn refresh(service: &Arc<Service>) -> Result<(), McpError> {
     let Some(log) = service.audit.clone() else {
         return Ok(());
     };
+    let store = service.store.clone();
     let report = tokio::task::spawn_blocking(move || {
-        crate::admin::static_audit_report(&log, WINDOW_DAYS, LIMIT)
+        crate::admin::static_audit_report(&log, store.as_deref(), WINDOW_DAYS, LIMIT)
     })
     .await
     .map_err(|e| McpError::audit(format!("静态审计任务失败: {e}")))??;

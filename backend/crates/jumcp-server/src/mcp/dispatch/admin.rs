@@ -292,7 +292,12 @@ impl McpServer {
             .unwrap_or(crate::admin::STATS_DEFAULT_WINDOW_DAYS);
         // 默认 50 而不是 HTTP 的 200：候选带着理由文本，整表塞进会话没有价值。
         let limit = args.get("limit").and_then(Value::as_i64).unwrap_or(50);
-        match crate::admin::tool_candidates_report(log, window_days, limit) {
+        match crate::admin::tool_candidates_report(
+            log,
+            self.service.store.as_deref(),
+            window_days,
+            limit,
+        ) {
             Ok(report) => tool_result(id, report, false),
             Err(e) => self.reject(id, actor, &e, json!({"tool": TOOL})),
         }
