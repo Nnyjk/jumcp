@@ -328,6 +328,34 @@ export interface ToolStatsPayload {
 /** 候选聚合族：决定建议模板的标识与证据含义。 */
 export type CandidateFamily = 'sql' | 'file' | 'http' | 'tool'
 
+/** 固化推荐档位。 */
+export type CandidateTier = 'high' | 'medium' | 'low'
+
+/** 已固化覆盖态。 */
+export type CandidateCoverageStatus =
+  | 'uncovered'
+  | 'draft_exists'
+  | 'covered_bypassed'
+  | 'covered_active'
+
+/** 多维度评分拆解。 */
+export interface CandidateScoreBreakdown {
+  recurrence: number
+  refinement: number
+  templateability: number
+  cost: number
+  breadth: number
+  reliability_penalty: number
+  coverage_adjustment: number
+}
+
+/** 已固化模板覆盖信息。 */
+export interface CandidateCoverage {
+  status: CandidateCoverageStatus
+  templates: string[]
+  template_calls: number
+}
+
 /** GET /admin/tools/candidates 的单条候选。 */
 export interface ToolCandidate {
   /** 聚合对象：SQL 表名 / 文件路径 / host+path / 上游工具。 */
@@ -336,17 +364,33 @@ export interface ToolCandidate {
   upstream_id: string
   upstream_tool: string
   score: number
+  tier: CandidateTier
+  /** 当前固化通道是否可直接起草模板（SQL 为 true）。 */
+  actionable: boolean
   calls: number
+  ok_calls: number
+  active_days: number
   longest_segment: number
   refined_calls: number
   failures: number
+  converged_retries: number
   distinct_tokens: number
+  dominant_shape_ratio: number | null
+  dominant_shape: string | null
+  distinct_variants: number
+  avg_elapsed_ms: number | null
+  avg_response_tokens: number | null
+  breakdown: CandidateScoreBreakdown
+  signals: string[]
+  coverage: CandidateCoverage
   /** 后端给出的加减分理由，原样展示，不在前端重算。 */
   reasons: string[]
   last_call_at: string | null
   last_outcome: string | null
   /** 最近一次调用的入参原文；缺证据时为 null。 */
   last_arguments: unknown
+  /** 主结构下最近一次成功调用的推荐固化入参；缺证据时为 null。 */
+  sample_arguments: unknown
 }
 
 export interface ToolCandidatesPayload {
